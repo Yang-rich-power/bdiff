@@ -18,7 +18,7 @@ class MirrorDoc:
     code_path: str
     code_hash: str = ""
     commit: str = ""
-    generator: str = "bdiff/0.3"
+    generator: str = "bdiff/0.4"
     overview: str = ""  # 文件总述（# 标题下、第一个 ## 之前）
     sections: dict[str, str] = field(default_factory=dict)  # 符号名 → 正文
     section_order: list[str] = field(default_factory=list)
@@ -133,3 +133,37 @@ class Mirror:
             p.unlink()
             return True
         return False
+
+    def write_commit_story(self, story: dict, when: str, change_list: list[str]) -> Path:
+        """提交总览落盘：`_commits/时间戳.md`（`_`开头字典序排最前，bdiff diff 先读总览）。
+
+        总览不是文件影子（无 code_hash 锚定），不走 Manifest；轻 frontmatter 仅记来源信息。
+        """
+        out = [
+            "---",
+            "kind: commit-story",
+            f"when: {when}",
+            f"files: {len(change_list)}",
+            'generator: "bdiff/0.4"',
+            "---",
+            "",
+            f"# 提交总览 {when}",
+            "",
+            story["overview"].strip("\n"),
+            "",
+        ]
+        for name, body in story["sections"].items():
+            out.append(f"## {name}")
+            out.append("")
+            out.append(body.strip("\n"))
+            out.append("")
+        d = self.root / "_commits"
+        d.mkdir(parents=True, exist_ok=True)
+        base = when.replace(" ", "-").replace(":", "")
+        p = d / f"{base}.md"
+        n = 1
+        while p.exists():  # 同秒重跑：加序号后缀，不覆盖已有总览
+            n += 1
+            p = d / f"{base}-{n}.md"
+        p.write_text("\n".join(out), encoding="utf-8")
+        return p

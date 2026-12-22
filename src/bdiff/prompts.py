@@ -44,8 +44,13 @@ def build_story_prompt(
     existing_overview: str,
     existing_sections: dict[str, str],
     is_new_file: bool,
+    commit_context: str = "",
 ) -> str:
-    """整文件业务故事 user prompt：一次讲完整个文件，按业务主题分节。"""
+    """整文件业务故事 user prompt：一次讲完整个文件，按业务主题分节。
+
+    commit_context：本次提交的全景（提交信息+全部变更文件清单）——让单文件故事
+    知道自己在这次改动里扮演什么角色（前因后果），而不是孤立讲一个文件。
+    """
     syms = "\n".join(f"- {s.name} ({s.kind}, 第{s.start}-{s.end}行)" for s in symbols[:60]) or "- （无可识别符号）"
     diff_part = (
         f"\n本次 diff（改了什么，涉及符号: {', '.join(touched) if touched else '无'}）:\n```diff\n{diff_text}\n```\n"
@@ -54,6 +59,11 @@ def build_story_prompt(
         "改前/改后/diff/本次变更等变更对比表述）\n"
     )
     ctx = f"\n现场上下文（commit信息/调用方/测试等，只可引用其中真实存在的名字）:\n{context_text}\n" if context_text else ""
+    cc = (
+        f"\n本次提交全景（{code_path} 只是其中一员，讲它时结合这次改动的整体意图）:\n{commit_context}\n"
+        if commit_context
+        else ""
+    )
     existing = ""
     if existing_overview or existing_sections:
         old_sections = "\n\n".join(f"## {k}\n{v}" for k, v in existing_sections.items())
@@ -75,7 +85,7 @@ def build_story_prompt(
 ```
 文件内符号:
 {syms}
-{diff_part}{ctx}{existing}
+{diff_part}{ctx}{cc}{existing}
 任务：为这个文件写一篇完整的白话业务故事（不是逐符号说明书）。
 
 overview：这个文件解决什么业务问题、在主流程的哪一步、上下游是谁（谁调用它、它调用谁），3-8句。
@@ -83,6 +93,45 @@ sections：按业务主题分节（人话标题，如"双路径开关""黄灯机
 边界与坑、关键开关。禁止按符号逐个罗列；琐碎符号（纯赋值构造器/getter/纯转发）并进相关正文一句话，
 不单独成节；小节标题禁止直接用符号名。
 {touched_note}
+输出 JSON：{{"overview": "……", "sections": {{"人话标题": "正文", …}}}}"""
+
+
+def build_commit_story_prompt(
+    message: str,
+    change_list: list[str],
+    diff_overview: str,
+    story_overviews: list[str],
+) -> str:
+    """提交总览 user prompt：讲清一次提交的前因后果/方案/流程/影响。
+
+    首行固定"提交总览:"（FakeLLM 按此匹配；人读 diff 时这也是总览的标识）。
+    """
+    msgs = message[:1500] or "（提交信息缺失——从变更内容推断这次改动在解决什么问题）"
+    changes = "\n".join(f"- {ln}" for ln in change_list)
+    stories = "\n\n".join(f"- {s}" for s in story_overviews[:20]) or "- （无）"
+    return f"""提交总览: {msgs}
+
+本次提交改动的全部文件（新增/修改/删除）:
+{changes}
+
+各文件变更diff摘录（截断，用于核对细节，禁止引用此处不存在的名字）:
+```diff
+{diff_overview[:12000]}
+```
+
+各文件白话故事的总述（已逐文件生成，总览与它们保持一致，不要矛盾）:
+{stories}
+
+任务：为这次提交写一篇总览白话。人审代码时先读它建立全局认识，再逐文件看细节。
+必须讲清四件事（自然融入行文，不要干巴巴列条目）：
+1. 前因：为什么要做这次改动（解决了什么问题/什么需求）。
+2. 方案：怎么解决的（整体思路，为什么这么改而不是别的改法——从diff证据推断，推断不出就写"代码推断，待确认"）。
+3. 流程：改动覆盖了哪条链路（从哪到哪，各文件在链路上的分工）。
+4. 后果：影响面与风险点（谁的行为变了、什么场景要重点验证）。
+
+overview：2-5句，概括这次提交干了什么、为什么。
+sections：按上述四件事分节或按你判断更好的叙事方式分节（人话标题）。
+
 输出 JSON：{{"overview": "……", "sections": {{"人话标题": "正文", …}}}}"""
 
 

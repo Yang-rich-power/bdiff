@@ -54,6 +54,19 @@ def head_commit(repo: Path) -> str | None:
     return out.strip()[:12]
 
 
+def commit_message(repo: Path) -> str:
+    """读正在写入的提交信息（pre-commit 触发时 message 已落 COMMIT_EDITMSG）。
+
+    worktree 等场景 .git 可能是文件，读不到就返回空串——message 是尽力获取的证据，
+    缺了不挡流程（总览从 diff 与文件故事推断前因后果）。
+    """
+    p = repo / ".git" / "COMMIT_EDITMSG"
+    try:
+        return p.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
 @dataclass(frozen=True)
 class Hunk:
     new_start: int  # 新文件中的起始行（1-based）

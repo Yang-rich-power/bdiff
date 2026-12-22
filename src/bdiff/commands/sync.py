@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import difflib
+from datetime import datetime
 from pathlib import Path
 
 from ..config import load_config
@@ -15,6 +16,7 @@ from ..gitrepo import (
     FileDiff,
     GitError,
     commit,
+    commit_message,
     diff_worktree,
     head_commit,
     init_repo,
@@ -25,7 +27,12 @@ from ..langs import Symbol, adapter_for, is_code_file, precise_touched
 from ..llm import LLMClient, LLMError
 from ..manifest import Manifest, sha256_text
 from ..mirror import Mirror
-from ..prompts import SYSTEM_PROMPT, build_story_prompt, build_story_rewrite_prompt
+from ..prompts import (
+    SYSTEM_PROMPT,
+    build_commit_story_prompt,
+    build_story_prompt,
+    build_story_rewrite_prompt,
+)
 from ..validators import GateResult, check_story_shape, validate_coverage, validate_section
 from ..workspace import find_repo, mirror_root_for
 from .hook import ensure_installed
@@ -34,10 +41,11 @@ MAX_REWRITES = 2  # 闸门失败重写上限
 
 MIRROR_README = """# {name} 的白话影子仓库（SHADOW.md）
 
-源仓库每次提交的白话分身：被提交变更触碰的代码文件，在这里有对应的人话讲解。
+源仓库每次提交的白话分身：被提交变更触碰的代码文件，在这里有对应的人话讲解；
+每次提交还有一篇总览（`_commits/`），讲清这次改动的前因/方案/流程/影响。
 
 - 影子从安装之后开始跟随提交；之前的代码没有影子（诚实，不回溯编造）。
-- 审阅提交时看 `bdiff diff` 的白话变更，不逐行读代码。
+- 审阅提交时看 `bdiff diff` 的白话变更（总览在最前），不逐行读代码。
 """
 
 
@@ -108,26 +116,122 @@ def cmd_sync(
         mirror.delete(rel)
         manifest.remove(manifest.md_path_for(rel))
 
-    synced, failed = [], []
+    synced, skipped, failed = [], [], []
     for rel in sorted(targets):
         try:
-            ok = _project(rel, diffs.get(rel), repo, mirror, manifest, client, collector, head, quiet, force=rel in forced)
-            (synced if ok else failed).append(rel)
-            if ok:
+            st = _project(rel, diffs.get(rel), repo, mirror, manifest, client, collector, head, quiet,
+                          force=rel in forced, commit_context=_commit_context(repo, diffs))
+            if st == "done":
+                synced.append(rel)
                 manifest.save()  # 逐文件进度落盘：中断后重跑只补未完成的
+            elif st == "skip":
+                skipped.append(rel)
+            else:
+                failed.append(rel)
         except (LLMError, GitError) as e:
             failed.append(rel)
             print(f"[失败] {rel}: {e}")
+
+    # 提交总览：本次真讲了新故事才生成（skip=新鲜跳过，不重复生成总览）
+    commit_story_ok = True
+    if synced:
+        change_list = [f"{'新增' if d.is_new else '删除' if d.is_deleted else '修改'} {p}" for p, d in sorted(diffs.items())]
+        story_overviews, story_texts = [], []
+        for rel in synced:
+            doc = mirror.read(rel)
+            if doc is not None:
+                story_overviews.append(f"{rel}: {doc.overview}")
+                story_texts.append(_story_text({"overview": doc.overview, "sections": doc.sections}))
+        commit_story_ok = _commit_story(
+            client, commit_message(repo), change_list, repo, diffs, story_overviews, story_texts, mirror, quiet,
+        )
 
     manifest.save()
     commit(mirror_dir, _commit_message(synced, deleted, failed))
     if not quiet:
         for rel in synced:
             print(f"[已同步] {rel}")
-        print(f"完成: 同步{len(synced)} 删除{len(deleted)} 失败{len(failed)}；镜像已commit。")
+        tail = "" if commit_story_ok else "；提交总览生成失败（本次提交的前因后果缺档）"
+        print(f"完成: 同步{len(synced)} 跳过{len(skipped)} 删除{len(deleted)} 失败{len(failed)}；镜像已commit{tail}。")
     for rel in failed:
         print(f"[失败] {rel}（旧说明保留，代码hash未锚定）")
-    return 1 if failed else 0
+    return 1 if (failed or not commit_story_ok) else 0
+
+
+def _commit_context(repo: Path, diffs: dict[str, FileDiff]) -> str:
+    """本次提交全景（喂给每个文件的故事）：提交信息 + 全部变更文件清单。"""
+    msg = commit_message(repo)
+    lines = [f"提交信息: {msg[:500]}" if msg else "提交信息: （未获取到——从diff推断意图）"]
+    lines += [f"{'新增' if d.is_new else '删除' if d.is_deleted else '修改'} {p}" for p, d in sorted(diffs.items())]
+    return "\n".join(lines)
+
+
+def _commit_story(
+    client: LLMClient,
+    message: str,
+    change_list: list[str],
+    repo: Path,
+    diffs: dict[str, FileDiff],
+    story_overviews: list[str],
+    story_texts: list[str],
+    mirror: Mirror,
+    quiet: bool,
+) -> bool:
+    """生成提交总览（前因/方案/流程/后果）：轻闸门（禁语+证据链），失败重写≤2次。
+
+    证据链 corpora 含已过闸门的文件故事全文——总览综合各文件故事时引用它们讲过的
+    名字是安全的（增量diff视角窄，只算diff会误杀总览对既有机制的复述）。
+    """
+    diff_parts = []
+    for rel in sorted(diffs):
+        fd = diffs[rel]
+        if fd.is_deleted:
+            diff_parts.append(f"--- {rel}（整个文件删除）")
+            continue
+        abs_p = repo / rel
+        if not abs_p.exists():
+            continue
+        try:
+            new_src = abs_p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        diff_parts.append(_diff_text(_old_source(repo, rel), new_src, rel)[:1800])
+    diff_overview = "\n\n".join(diff_parts)
+    corpora = [message, diff_overview, "\n".join(story_texts)]
+
+    def _gen(prev: str | None, errors: list[str]) -> dict | None:
+        if prev is None:
+            prompt = build_commit_story_prompt(message, change_list, diff_overview, story_overviews)
+        else:
+            prompt = build_story_rewrite_prompt("本次提交总览", diff_overview[:12000], errors, prev, [])
+        try:
+            data = client.chat(SYSTEM_PROMPT, prompt)
+            return _parse_story(LLMClient.parse_json_object(data))
+        except LLMError:
+            return None
+
+    story = _gen(None, [])
+    gate = None
+    tries = 0
+    while True:
+        if story is None:
+            gate = GateResult(ok=False, errors=["LLM未返回有效总览（overview+sections）"])
+        else:
+            g = validate_section(_story_text(story), need_change_pair=False, corpora=corpora)
+            gate = GateResult(ok=not g.errors, errors=g.errors, warnings=g.warnings)
+        if gate.ok or story is None or tries >= MAX_REWRITES:
+            break
+        tries += 1
+        story = _gen(_story_text(story), gate.errors)
+
+    if story is None or not gate.ok:
+        if not quiet:
+            for e in gate.errors[:4]:
+                print(f"[总览闸门未过] {e}")
+        return False
+    when = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    mirror.write_commit_story(story, when, change_list)
+    return True
 
 
 def _setup_mirror(repo: Path, mirror_dir: Path) -> None:
@@ -155,15 +259,25 @@ def _project(
     head: str,
     quiet: bool,
     force: bool = False,  # 显式路径=强制重建，跳过新鲜检查
-) -> bool:
-    """投影单个变更文件：故事生成→闸门→带因重写→落盘锚定。"""
+    commit_context: str = "",
+) -> str:
+    """投影单个变更文件：故事生成→闸门→带因重写→落盘锚定。
+
+    返回状态：done=本次真讲了新故事；skip=新鲜/无实质变更，未调LLM；fail=闸门未过。
+    """
     abs_p = repo / rel
     if not abs_p.exists():
-        return False
+        return "fail"
     new_source = abs_p.read_text(encoding="utf-8", errors="replace")
     old_source = _old_source(repo, rel)
     is_new_file = old_source == ""
     adapter = adapter_for(rel)
+
+    # 已讲过且内容未变 → 跳过（重复sync幂等：不重投、不重复生成提交总览）
+    if not force:
+        doc_now = mirror.read(rel)
+        if doc_now is not None and doc_now.code_hash == sha256_text(new_source):
+            return "skip"
 
     hunks = fd.hunks if fd else []
     symbols_new = adapter.symbols(new_source)
@@ -178,10 +292,7 @@ def _project(
         touched = precise_touched(symbols_new, hunks) if hunks else []
         removed = [s for s in old_symbols if s.name not in {n.name for n in symbols_new}] if hunks else []
         if not touched and not removed:
-            # 无增量diff（stale兜底/强制重建路径）：已新鲜则跳过，否则整篇重投当前状态
-            doc_now = mirror.read(rel)
-            if not force and doc_now is not None and doc_now.code_hash == sha256_text(new_source):
-                return True
+            # 无增量diff（stale兜底/强制重建路径）：整篇重投当前状态
             targets = list(symbols_new)
             touched_names = [s.name for s in symbols_new]
             changed_pair = False
@@ -193,14 +304,19 @@ def _project(
             cov_names = {s.name for s in touched}
 
     if not targets:
-        return True  # 仅注释/空白变更，无需重讲
+        # 仅注释/空白变更：讲过则补锚定hash（否则每次sync都误判stale重投）；
+        # 没讲过且无符号可讲（纯注释文件）——保持无档，零成本跳过
+        doc = mirror.read(rel)
+        if doc is not None:
+            manifest.set_entry(rel, sha256_text(new_source), head, list(doc.sections.keys()) or doc.section_order)
+        return "skip"
 
     context_text = collector.collect(rel, touched_names[:6], fd) if fd else ""
     diff_text = _diff_text(old_source, new_source, rel)
     existing = mirror.read(rel)
     symbol_names = {s.name for s in symbols_new}
 
-    story = _gen_story(client, rel, new_source, diff_text, symbols_new, touched_names, context_text, existing, is_new_file)
+    story = _gen_story(client, rel, new_source, diff_text, symbols_new, touched_names, context_text, existing, is_new_file, commit_context)
     corpora = [new_source, old_source, context_text, diff_text]
 
     def _gate(st: dict | None) -> GateResult:
@@ -226,12 +342,12 @@ def _project(
         if story is not None and not quiet:
             for e in gate.errors[:4]:
                 print(f"[闸门未过] {rel}: {e}")
-        return False
+        return "fail"
 
     mirror.write_story(rel, story["overview"], story["sections"])
     _anchor(mirror, rel, rel_code_hash=sha256_text(new_source), head=head)
     manifest.set_entry(rel, sha256_text(new_source), head, list(story["sections"].keys()))
-    return True
+    return "done"
 
 
 def _story_text(st: dict) -> str:
@@ -249,10 +365,11 @@ def _parse_story(obj) -> dict | None:
     return {"overview": ov, "sections": sections}
 
 
-def _gen_story(client, rel, new_source, diff_text, symbols, touched, context_text, existing, is_new_file) -> dict | None:
+def _gen_story(client, rel, new_source, diff_text, symbols, touched, context_text, existing, is_new_file, commit_context="") -> dict | None:
     prompt = build_story_prompt(
         rel, new_source, diff_text, symbols, touched, context_text,
         existing.overview if existing else "", existing.sections if existing else {}, is_new_file,
+        commit_context,
     )
     try:
         data = client.chat(SYSTEM_PROMPT, prompt)
@@ -278,7 +395,7 @@ def _anchor(mirror: Mirror, rel: str, rel_code_hash: str, head: str) -> None:
         doc = MirrorDoc(code_path=rel)
     doc.code_hash = rel_code_hash
     doc.commit = head
-    doc.generator = "bdiff/0.3"
+    doc.generator = "bdiff/0.4"
     p = mirror.path_for(rel)
     p.write_text(doc.render(), encoding="utf-8")
 

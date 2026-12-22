@@ -28,8 +28,10 @@ class MockLLM(LLMClient):
     def __init__(self, answers):
         super().__init__("http://mock", "k", "mock")
         self.answers = answers  # 文件名 → story dict
+        self.calls = 0
 
     def chat(self, system, user, response_json=True):
+        self.calls += 1
         for key, val in self.answers.items():
             if key in user:
                 return json.dumps(val, ensure_ascii=False)
@@ -98,6 +100,34 @@ STORY_V3 = {
     },
 }
 
+COMMIT_STORY = {
+    "overview": "这次提交堵住姓名匹配的一个脏数据漏洞：纯空格的名字此前会被当成正常姓名参与 `matchByName` 匹配。",
+    "sections": {
+        "为什么要改": "运营反馈里出现过全空格的脏姓名，改前 `matchByName` 只拦截 `isEmpty()` 的名字，空格串会进 `nameIndex` 查询，可能错归因。",
+        "方案与流程": "在 `matchByName` 的空值拦截处加 `trim()`（先去首尾空格再判空），一行改动，手机号主链路 `matchOrderByPhone` 不受影响。",
+        "影响与验证": "所有姓名兜底归因场景：全空格姓名改后返回 null（不再归因）；正常姓名行为不变。重点回归脏数据批次的归因报表。",
+    },
+}
+
+STORY_V4 = {
+    "overview": STORY_V2["overview"],
+    "sections": {
+        "姓名兜底链路": STORY_V2["sections"]["姓名兜底链路"].replace("纯空格", "纯空格（上一提交已加 trim 拦截）"),
+        "阈值收紧": (
+            "`Matcher` 的门槛字段 `phoneThreshold`（构造时可覆盖默认值）改前默认 5，改后默认 6：长度恰好 5 的疑似短号不再进手机号匹配，"
+            "`matchOrderByPhone` 直接对它们返回 null，落到 `matchByName` 姓名兜底链路。宁可漏归因不可错归因。"
+        ),
+    },
+}
+
+COMMIT_STORY_V4 = {
+    "overview": "这次提交把手机号匹配门槛 `phoneThreshold` 从 5 调到 6，进一步收紧脏数据进主链路的口子。",
+    "sections": {
+        "为什么要改": "改前 `phoneThreshold` 是 5，长度恰好 5 的疑似短号会进 `matchOrderByPhone` 手机号匹配；改后提到 6，这类号码直接落 `matchByName` 姓名兜底。",
+        "影响与验证": "5 位号码的归因从手机号链路改走姓名兜底，归因报表里手机号归因占比可能下降、姓名兜底占比上升，需要观察两个报表的波动。",
+    },
+}
+
 
 def run(cmd):
     p = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True)
@@ -134,17 +164,31 @@ def main():
         "if (name == null || name.trim().isEmpty()) {",
     ))
 
-    print("== 3. bdiff sync（影子：只讲被变更触碰的文件，1次LLM调用）")
-    rc = cmd_sync(client=MockLLM({"文件: src/main/java/com/ad/attribution/Matcher.java": STORY_V3}), repo=REPO)
-    print("   rc =", rc)
+    print("== 3. bdiff sync（影子：文件故事1次 + 提交总览1次）")
+    mock = MockLLM({
+        "文件: src/main/java/com/ad/attribution/Matcher.java": STORY_V3,
+        "提交总览": COMMIT_STORY,
+    })
+    rc = cmd_sync(client=mock, repo=REPO)
+    print("   rc =", rc, "（LLM调用", mock.calls, "次）")
 
     print("== 4. 提交代码 v3（--no-verify 跳过hook：影子已在step3生成，避免demo再调真实API）")
     git("-c", "user.email=d@d", "-c", "user.name=d", "commit", "-am", "v3: matchByName 拦截纯空格姓名", "--no-verify")
 
-    print("\n== 5. bdiff status")
+    print("== 5. 第二次迭代：phoneThreshold 5→6，影子跟随第二次提交")
+    m.write_text(m.read_text().replace("private int phoneThreshold = 5;", "private int phoneThreshold = 6;"))
+    mock2 = MockLLM({
+        "文件: src/main/java/com/ad/attribution/Matcher.java": STORY_V4,
+        "提交总览": COMMIT_STORY_V4,
+    })
+    rc = cmd_sync(client=mock2, repo=REPO)
+    git("-c", "user.email=d@d", "-c", "user.name=d", "commit", "-am", "v4: phoneThreshold 5→6", "--no-verify")
+    print("   rc =", rc, "（LLM调用", mock2.calls, "次）")
+
+    print("\n== 6. bdiff status")
     cmd_status(repo=REPO)
 
-    print("\n== 6. bdiff diff（白话diff，这就是人要审的东西）")
+    print("\n== 7. bdiff diff（白话diff：先提交总览，后文件故事变更——人要审的东西）")
     cmd_diff(repo=REPO)
 
 

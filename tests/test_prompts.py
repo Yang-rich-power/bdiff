@@ -1,7 +1,8 @@
-"""prompt 模板测试：故事型场景指令 + 读者规则。"""
+"""prompt 模板测试：故事型场景指令 + 读者规则 + 提交总览。"""
 from bdiff.langs import Symbol
 from bdiff.prompts import (
     SYSTEM_PROMPT,
+    build_commit_story_prompt,
     build_story_prompt,
     build_story_rewrite_prompt,
 )
@@ -65,3 +66,27 @@ class Test重写prompt:
         assert "证据链失败" in p
         assert "旧故事" in p
         assert "match" in p
+
+
+class Test提交总览prompt:
+    def test_前因后果四要素与全景输入(self):
+        p = build_commit_story_prompt(
+            message="收紧过滤规则",
+            change_list=["修改 src/matcher.py", "新增 tests/test_match.py"],
+            diff_overview="diff --git a/src/matcher.py\n+isalnum",
+            story_overviews=["src/matcher.py: 按长度过滤名字。"],
+        )
+        assert p.startswith("提交总览: 收紧过滤规则")  # FakeLLM按此匹配
+        assert "前因" in p and "方案" in p and "流程" in p and "后果" in p
+        assert "修改 src/matcher.py" in p  # 全景清单进prompt
+        assert "isalnum" in p
+        assert "按长度过滤名字" in p  # 已生成故事的总述，保持一致
+
+    def test_缺失message给出推断指令(self):
+        p = build_commit_story_prompt("", ["修改 a.py"], "diff", [])
+        assert "提交信息缺失" in p
+        assert "推断" in p
+
+    def test_证据链约束_禁止引用摘录外名字(self):
+        p = build_commit_story_prompt("m", ["修改 a.py"], "diff", [])
+        assert "禁止引用此处不存在的名字" in p

@@ -1,6 +1,7 @@
 """bdiff read / bdiff diff：白话的查看与白话diff（镜像仓库git diff的包装）。"""
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from ..manifest import Manifest, sha256_text
@@ -55,10 +56,16 @@ def cmd_diff(commit_range: str | None = None, stat_only: bool = False, repo: Pat
     return 0
 
 
+_FM_LINE = re.compile(r"[+-](code_hash|commit|generator|kind|when|files): ")  # 机器锚定行
+
+
 def _beautify(diff_text: str) -> str:
-    """轻量美化：md路径还原成代码路径视角，diff行原文保留。"""
+    """轻量美化：md路径还原成代码路径视角；frontmatter锚定行（hash/commit漂移）
+    是机器事实，不进人的审查视野。"""
     out = []
     for ln in diff_text.splitlines():
+        if _FM_LINE.match(ln):
+            continue
         if ln.startswith(("--- ", "+++ ")):
             p = ln[4:].strip()
             if p.startswith(("a/", "b/")):

@@ -36,9 +36,26 @@ INCR_STORY = {
     },
 }
 
+# 提交总览标准产出（过轻闸门：禁语无、引用的名字都在 diff/message/故事总述里）
+COMMIT_STORY = {
+    "overview": "这次提交收紧了名字过滤规则：`match` 除了看长度，还要求名字是字母数字。",
+    "sections": {
+        "为什么要改": "改前 `match` 只看长度，纯符号串也能命中；改后追加 `isalnum()` 校验，挡住带符号的名字。",
+        "影响与验证": "调用 `match` 的上游在名字带符号时会得到 False，这批场景要重点回归。",
+    },
+}
+
 
 def _story_json(ov, secs):
     return json.dumps({"overview": ov, "sections": secs}, ensure_ascii=False)
+
+
+def _sync_script(story_json: str) -> list:
+    """变更场景标准脚本：文件故事 + 提交总览。"""
+    return [
+        ("文件: src/matcher.py", story_json),
+        ("提交总览", _story_json(COMMIT_STORY["overview"], COMMIT_STORY["sections"])),
+    ]
 
 
 def _first_run(repo, client=None):
@@ -86,10 +103,10 @@ class Test变更投影:
     def test_改文件_整篇故事投影锚定镜像commit(self, repo):
         self._first(repo)
         (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
-        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        client = FakeLLM(_sync_script(_story_json(INCR_STORY["overview"], INCR_STORY["sections"])))
         rc = cmd_sync(quiet=True, client=client, repo=repo)
         assert rc == 0
-        assert len(client.calls) == 1  # 只1次LLM调用：变更只有1个文件
+        assert len(client.calls) == 2  # 1次文件故事 + 1次提交总览
 
         doc = Mirror(_mirror_dir(repo)).read("src/matcher.py")
         assert doc.overview == INCR_STORY["overview"]
@@ -98,6 +115,48 @@ class Test变更投影:
         m = Manifest.load(_mirror_dir(repo))
         assert m.health(repo, {"src/matcher.py": sha256_text(NEW_BODY), "README.md": sha256_text("# demo\n")})["stale"] == []
         assert "bdiff sync" in git(_mirror_dir(repo), "log", "--oneline")
+
+    def test_提交总览生成_diff先总览后文件(self, repo):
+        """每次提交一篇总览（_commits/时间戳.md）；bdiff diff 时总览排最前。"""
+        self._first(repo)
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        client = FakeLLM(_sync_script(_story_json(INCR_STORY["overview"], INCR_STORY["sections"])))
+        assert cmd_sync(quiet=True, client=client, repo=repo) == 0
+        mirror_dir = _mirror_dir(repo)
+        commits = sorted((mirror_dir / "_commits").glob("*.md"))
+        assert len(commits) == 1
+        text = commits[0].read_text(encoding="utf-8")
+        assert "kind: commit-story" in text
+        assert "为什么要改" in text  # 前因后果叙事
+
+        # 第二次提交 → 镜像第二个commit，diff HEAD~1 可读；验证总览排在文件故事前
+        git(repo, "add", "-A")
+        git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "v2", "--no-verify")
+        p = repo / "src" / "matcher.py"
+        p.write_text(p.read_text(encoding="utf-8") + "\n# 注释触发重讲\n", encoding="utf-8")
+        client2 = FakeLLM(_sync_script(_story_json(INCR_STORY["overview"], INCR_STORY["sections"])))
+        assert cmd_sync(quiet=True, client=client2, repo=repo) == 0
+        assert len(list((mirror_dir / "_commits").glob("*.md"))) == 2  # 每次提交一篇
+
+        from bdiff.commands.view import cmd_diff
+
+        rc, out = _capture(lambda: cmd_diff(repo=repo))
+        assert rc == 0
+        assert "提交总览" in out
+        assert out.index("_commits/") < out.index("src/matcher")  # 总览排最前
+
+    def test_重复sync幂等_不重投不重复总览(self, repo):
+        self._first(repo)
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        client = FakeLLM(_sync_script(_story_json(INCR_STORY["overview"], INCR_STORY["sections"])))
+        assert cmd_sync(quiet=True, client=client, repo=repo) == 0
+        n_commits = len(list((_mirror_dir(repo) / "_commits").glob("*.md")))
+        client2 = FakeLLM(_sync_script(_story_json(INCR_STORY["overview"], INCR_STORY["sections"])))
+        rc, out = _capture(lambda: cmd_sync(client=client2, repo=repo))
+        assert rc == 0
+        assert client2.calls == []  # 已讲过且内容未变：零调用
+        assert len(list((_mirror_dir(repo) / "_commits").glob("*.md"))) == n_commits
+        assert "跳过1" in out
 
     def test_没被提交触碰过的文件没有影子(self, repo):
         self._first(repo)
@@ -118,14 +177,18 @@ class Test变更投影:
         auth = repo / "src" / "auth.py"
         auth.write_text("def login(u):\n    return True\n", encoding="utf-8")
         story = {"overview": "auth.py 负责登录校验。", "sections": {"登录入口": "`login` 当前恒返回 True，占位实现。"}}
-        client = FakeLLM([("文件: src/auth.py", _story_json(story["overview"], story["sections"]))])
+        ov = {"overview": "这次提交加了登录占位实现，`login` 恒返回 True。", "sections": {"影响": "调用 `login` 的上游暂时全部放行，上真实验证逻辑前要重点盯。"}}
+        client = FakeLLM([
+            ("文件: src/auth.py", _story_json(story["overview"], story["sections"])),
+            ("提交总览", _story_json(ov["overview"], ov["sections"])),
+        ])
         assert cmd_sync(quiet=True, client=client, repo=repo) == 0
         assert Mirror(_mirror_dir(repo)).read("src/auth.py") is not None
 
     def test_删除代码_影子同步删除(self, repo):
         self._first(repo)
         (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
-        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        client = FakeLLM(_sync_script(_story_json(INCR_STORY["overview"], INCR_STORY["sections"])))
         assert cmd_sync(quiet=True, client=client, repo=repo) == 0
 
         git(repo, "rm", "-qf", "src/matcher.py")
@@ -151,7 +214,7 @@ class Test变更投影:
         assert _first_run(repo) == 0
         (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
         monkeypatch.setenv("GIT_INDEX_FILE", str(_mirror_dir(repo) / "stolen-index"))
-        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        client = FakeLLM(_sync_script(_story_json(INCR_STORY["overview"], INCR_STORY["sections"])))
         assert cmd_sync(quiet=True, client=client, repo=repo) == 0
         # 源仓库 index 只有源文件，未被镜像 commit 污染（用已隔离的run_git验证）
         from bdiff.gitrepo import run_git as clean_git
@@ -171,6 +234,7 @@ class Test闸门:
         client = FakeLLM([
             ("文件: src/matcher.py", bad),
             ("请重写", _story_json(INCR_STORY["overview"], INCR_STORY["sections"])),
+            ("提交总览", _story_json(COMMIT_STORY["overview"], COMMIT_STORY["sections"])),
         ])
         assert cmd_sync(quiet=True, client=client, repo=repo) == 0
         after = Mirror(_mirror_dir(repo)).read("src/matcher.py")
@@ -194,7 +258,7 @@ class Test闸门:
     def test_投影成功后提交_再改未提交_变更路径重讲(self, repo):
         self._first(repo)
         (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
-        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        client = FakeLLM(_sync_script(_story_json(INCR_STORY["overview"], INCR_STORY["sections"])))
         assert cmd_sync(quiet=True, client=client, repo=repo) == 0
         m = Manifest.load(_mirror_dir(repo))
         assert m.health(repo, {"src/matcher.py": sha256_text(NEW_BODY)})["stale"] == []
@@ -209,6 +273,7 @@ class Test闸门:
         client = FakeLLM([
             ("文件: src/matcher.py", fabricate),
             ("请重写", _story_json(INCR_STORY["overview"], INCR_STORY["sections"])),
+            ("提交总览", _story_json(COMMIT_STORY["overview"], COMMIT_STORY["sections"])),
         ])
         assert cmd_sync(quiet=True, client=client, repo=repo) == 0
         assert "PhoneChecker" not in _all_text(Mirror(_mirror_dir(repo)).read("src/matcher.py"))
@@ -223,27 +288,48 @@ class Test闸门:
         client = FakeLLM([
             ("文件: src/matcher.py", miss),
             ("请重写", _story_json(INCR_STORY["overview"], INCR_STORY["sections"])),
+            ("提交总览", _story_json(COMMIT_STORY["overview"], COMMIT_STORY["sections"])),
         ])
         assert cmd_sync(quiet=True, client=client, repo=repo) == 0
         assert "isalnum()" in _all_text(Mirror(_mirror_dir(repo)).read("src/matcher.py"))
+
+    def test_提交总览闸门失败_退出码1_无总览档(self, repo):
+        """总览编造（引用diff里不存在的名字）→ 重写仍编造 → 警告+退出码1，不落总览。"""
+        self._first(repo)
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        bad_overview = _story_json(
+            "这次提交让 `OrderService.dispatch()` 走了新链路。",  # OrderService 不存在于任何证据
+            {"方案": "改走 `FooBar.process()`。"},
+        )
+        client = FakeLLM([
+            ("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"])),
+            ("提交总览", bad_overview),
+            ("请重写", bad_overview),
+        ])
+        rc, out = _capture(lambda: cmd_sync(client=client, repo=repo))
+        assert rc == 1
+        assert "总览闸门未过" in out
+        assert not (_mirror_dir(repo) / "_commits").exists() or not list((_mirror_dir(repo) / "_commits").glob("*.md"))
+        # 文件故事不受牵连，已正常落盘
+        assert Mirror(_mirror_dir(repo)).read("src/matcher.py") is not None
 
 
 class Test强制重建与查看:
     def test_paths强制重建_fresh也重投(self, repo):
         assert _first_run(repo) == 0
         (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
-        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        client = FakeLLM(_sync_script(_story_json(INCR_STORY["overview"], INCR_STORY["sections"])))
         assert cmd_sync(quiet=True, client=client, repo=repo) == 0
-        # 影子已新鲜，但显式路径=强制重建：再花1次LLM调用
-        client2 = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        # 影子已新鲜，但显式路径=强制重建：再花1次文件调用+1次总览调用
+        client2 = FakeLLM(_sync_script(_story_json(INCR_STORY["overview"], INCR_STORY["sections"])))
         assert cmd_sync(paths=["src/matcher.py"], quiet=True, client=client2, repo=repo) == 0
-        assert len(client2.calls) == 1
+        assert len(client2.calls) == 2
         assert "isalnum" in _all_text(Mirror(_mirror_dir(repo)).read("src/matcher.py"))
 
     def test_read与diff命令(self, repo, capsys):
         assert _first_run(repo) == 0
         (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
-        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        client = FakeLLM(_sync_script(_story_json(INCR_STORY["overview"], INCR_STORY["sections"])))
         assert cmd_sync(quiet=True, client=client, repo=repo) == 0
 
         assert main(["read", "src/matcher.py", "--symbol", "match"]) == 0
@@ -256,7 +342,7 @@ class Test强制重建与查看:
     def test_status影子统计(self, repo):
         assert _first_run(repo) == 0
         (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
-        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        client = FakeLLM(_sync_script(_story_json(INCR_STORY["overview"], INCR_STORY["sections"])))
         assert cmd_sync(quiet=True, client=client, repo=repo) == 0
 
         rc, out = _capture(lambda: __import__("bdiff.commands.status", fromlist=["cmd_status"]).cmd_status())
