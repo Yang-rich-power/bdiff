@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 import stat
-import subprocess
 import sys
 from pathlib import Path
 
+from ..gitrepo import run_git
 from ..workspace import find_repo
 
 MARKER_BEGIN = "# >>> bdiff-autosync >>>"
@@ -26,11 +26,10 @@ exit 0
 
 
 def _hook_path(repo: Path) -> Path:
-    out = subprocess.run(["git", "-C", str(repo), "rev-parse", "--git-path", "hooks"],
-                         capture_output=True, text=True)
-    if out.returncode != 0:
+    out = run_git(repo, "rev-parse", "--git-path", "hooks", check=False).strip()
+    if not out:
         raise RuntimeError("不是git仓库或无法定位hooks目录")
-    return repo / out.stdout.strip() / "pre-commit"
+    return repo / out / "pre-commit"
 
 
 def _has_marker(text: str) -> bool:
@@ -46,6 +45,21 @@ def cmd_hook(action: str) -> int:
         return _uninstall(hook)
     print(f"未知操作: {action}（用 install/uninstall）")
     return 1
+
+
+def ensure_installed(repo: Path) -> bool:
+    """静默装 hook（sync 首跑自动调用）。返回是否新装。已装/失败不报错（永不阻断主流程）。"""
+    try:
+        hook = _hook_path(repo)
+        if hook.exists() and _has_marker(hook.read_text(encoding="utf-8")):
+            return False
+        old = hook.read_text(encoding="utf-8") if hook.exists() else ""
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text(old + ("" if old.endswith("\n") or not old else "\n") + HOOK_BLOCK, encoding="utf-8")
+        hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return True
+    except Exception:
+        return False
 
 
 def _install(hook: Path) -> int:

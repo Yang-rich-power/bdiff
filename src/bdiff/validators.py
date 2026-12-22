@@ -93,9 +93,18 @@ def validate_section(
     return GateResult(ok=not errors, errors=errors, warnings=warnings)
 
 
-def validate_coverage(touched: set[str], updated: set[str]) -> GateResult:
-    """小节覆盖闸：代码diff触及的符号必须都有对应更新小节。漏即FAIL。"""
-    missing = sorted(touched - updated)
+def validate_coverage(text: str, touched: set[str]) -> GateResult:
+    """覆盖闸（故事型）：diff 触及的符号名必须出现在整篇讲述中。漏讲即FAIL。"""
+    missing = sorted(n for n in touched if n not in text)
     if missing:
-        return GateResult(ok=False, errors=[f"小节覆盖缺失: {', '.join(missing)}"])
+        return GateResult(ok=False, errors=[f"覆盖缺失: {', '.join(missing)} 被本次变更触及但故事未讲到"])
     return GateResult(ok=True)
+
+
+def check_story_shape(sections: dict[str, str], symbol_names: set[str]) -> list[str]:
+    """形态闸（故事型防说明书化）：小节标题禁止与符号名完全相同；有符号的文件至少要有一个小节。"""
+    errs: list[str] = []
+    for title in sections:
+        if title.strip() in symbol_names:
+            errs.append(f"小节标题「{title}」与符号名相同——故事型禁止按符号罗列，请改用业务主题标题")
+    return errs

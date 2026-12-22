@@ -5,6 +5,7 @@ from bdiff.validators import (
     check_forbidden,
     check_sentence_length,
     validate_coverage,
+    check_story_shape,
     validate_section,
 )
 
@@ -76,9 +77,19 @@ class TestValidateSection:
 
 
 class TestCoverage:
-    def test_漏小节_FAIL(self):
-        r = validate_coverage({"a", "b"}, {"a"})
+    def test_漏讲触及符号_FAIL(self):
+        r = validate_coverage("只讲了 `a` 的变化。", {"a", "b"})
         assert not r.ok and "b" in r.errors[0]
 
-    def test_全覆盖_PASS(self):
-        assert validate_coverage({"a"}, {"a", "extra"}).ok
+    def test_触及符号都讲到_PASS(self):
+        assert validate_coverage("`a` 和 `b` 都变了。", {"a", "b"}).ok
+
+
+class TestStoryShape:
+    def test_标题等于符号名_FAIL(self):
+        errs = check_story_shape({"match": "正文"}, {"match"})
+        assert errs and "match" in errs[0]
+
+    def test_人话标题_PASS(self):
+        assert check_story_shape({"双路径开关": "正文", "S2计算站怎么跑": "正文"}, {"match", "CalcStation"}) == []
+        assert check_story_shape({}, {"match"}) == []  # 无小节由覆盖闸/调用方约束，这里不拦

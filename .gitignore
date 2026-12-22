@@ -9,3 +9,6 @@ dist/
 # 演示仓库（含嵌套.git与镜像，run_demo.py 可重建）
 testdata/demo-app/
 testdata/demo-app.blang/
+.DS_Store
+__pycache__/
+*.egg-info/

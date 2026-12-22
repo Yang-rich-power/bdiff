@@ -24,5 +24,5 @@ def mirror_root_for(repo: Path) -> Path:
 def require_mirror(repo: Path) -> Path:
     m = mirror_root_for(repo)
     if not (m / "manifest.json").exists():
-        raise GitError(f"镜像仓库不存在或未初始化: {m}\n先运行 bdiff init")
+        raise GitError(f"影子仓库不存在: {m}\n先运行 bdiff sync（首次运行会自动创建）")
     return m

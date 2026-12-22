@@ -1,50 +1,55 @@
-# bdiff 设计方案 —— 白话版Git
+# bdiff 设计方案 —— 白话版Git（影子模式）
 
-> 状态：设计定稿（2026-12-22 与用户讨论收敛）。本文件是实现与后续迭代的唯一依据。
+> 状态：设计定稿（2026-12-22 方向收敛：砍掉全量初始化，只做提交影子）。本文件是实现与后续迭代的唯一依据。
 
 ## 一句话定义
 
-给代码仓库建一个**平行维护的白话镜像仓库**：同路径、同结构，一份代码文件对应一份人话说明；代码变更被投影成白话变更。**人的审查对象从代码换成白话文**——不再审代码，审白话：设计、意图、差异、原因、细节、关键变量。
+源仓库每次 git 提交的白话分身：**提交什么，影子讲什么**。变更的代码文件在镜像里有对应的人话故事；没被提交触碰过的文件没有影子（诚实，不回溯编造）。人的审查对象从代码换成白话——审每次提交"让行为变了什么、为什么"。
 
 ## 核心原则（顺序即优先级）
 
 1. **保真高于生成**：审白话的前提是白话不撒谎。投影写偏/漏/编 = 审小说，比不审危险。核心资产是机器可验的保真闸门，不是生成能力。
 2. **确定性归代码，LLM只填槽**：所有规则做成程序化校验，LLM产物必须过闸才落盘，不过闸带错误重写（有重试上限）。禁止纯prompt/skill软约束方案（用户明确否决，理由：易漂移）。
 3. **现取不维护**：知识不建词典。每次sync顺着diff现场收集上下文（commit信息、调用方、被调方、测试、相关文档）。意图不设输入端：why从证据现读，读不出标"代码推断待确认"，不许编。
+4. **影子只跟提交流走**：没有"全量首投"，没有"覆盖率"概念。理解项目来自干活过程，不来自读生成的长文（用户定论：不管什么风格，短时间都不可能让使用者了解细节）。
 
 ## 已锁定决策
 
 | # | 决策 | 内容 |
 |---|---|---|
 | 1 | 形态 | CLI工具 `bdiff`，Python实现，体验对齐git子命令 |
-| 2 | 镜像仓库 | `<仓库名>.blang/`，与代码仓库同级，**本身是独立git仓库**，sync后自动commit（镜像的git历史=白话演进史） |
+| 2 | 影子仓库 | `<仓库名>.blang/`，与代码仓库同级，**本身是独立git仓库**，sync后自动commit（镜像的git历史=白话演进史） |
 | 3 | 同路径映射 | `src/x/Matcher.java` ↔ `<镜像>/src/x/Matcher.md`，找说明=看同路径 |
 | 4 | 无changes目录 | 白话diff = 镜像仓库自身的git diff，不生成独立报告 |
-| 5 | 小节锚定 | md按代码实体分节（`## 符号名`）；sync**只重写受影响小节，禁止整文件重写**（保证镜像diff干净对应代码diff） |
-| 6 | hash锚定新鲜度 | manifest记录代码文件内容hash；过期/缺失/孤儿全部是机器事实，不靠感觉 |
-| 7 | 白话六要素 | 设计（为何此结构、备选为何不用）、意图（解决谁的什么问题）、差异（改前/改后落到具体对象）、原因（非改不可的证据）、细节（边界/隐含约定/坑）、关键变量（阈值/开关/字段：当前值、动了会怎样）。**锁含量不锁格式**（用户明确否决固定模板分段） |
-| 8 | 首次按需 | init只建骨架；sync支持 `--all` / 指定路径 / 默认增量，不追求一次铺满 |
-| 9 | LLM接入 | OpenAI兼容API（智谱GLM兼容），base_url/api_key/model可配置 |
-| 10 | 分级投影 | 首投`sync --all`先分级（1次LLM调用）：核心文件→全符号投影；边缘文件→一句话档。边缘档被diff触碰自动升级；`sync <路径>`强制完整建档；`read --overview`看PROJECT.md |
+| 5 | 故事型投影 | 整文件一篇白话**业务故事**（假设读者会Python但完全不懂这个业务）：小节按业务主题组织（人话标题），禁止逐符号罗列；术语首次出现就地解释 |
+| 6 | hash锚定新鲜度 | manifest记录代码文件内容hash；过期/孤儿是机器事实，不靠感觉 |
+| 7 | 白话六要素 | 设计、意图、差异（改前/改后落到具体对象）、原因、细节、关键变量。**锁含量不锁格式** |
+| 8 | 影子时点 | **无init命令**。`bdiff sync` 首跑自动建影子仓库+装hook（零LLM调用）；影子从安装后开始跟随提交，之前的代码没有影子 |
+| 9 | 变更驱动 | 只投影**工作区vs HEAD**有变更的代码文件（hook在pre-commit触发，正对本次提交内容）；非代码文件不投影；删码即删影 |
+| 10 | LLM接入 | OpenAI兼容API（智谱GLM兼容），base_url/api_key/model可配置 |
+| 11 | hook环境隔离 | pre-commit运行时git导出GIT_INDEX_FILE等变量，bdiff所有git子进程一律剥离（否则镜像commit会污染源仓库index → invalid object） |
 
 ## 用户明确否决的方案（不得回潮）
 
+- ❌ **init + 全量首投影（`sync --all`）** → "通过init读懂项目"是伪需求：没人读13篇长文来了解项目，理解来自干活过程（2026-12-22 用户定论，分级投影/PROJECT.md/一句话档/目录归档全套随之砍除）
 - ❌ changes/ 独立变更目录、独立报告页 → 白话diff就是镜像仓库的git diff
-- ❌ 固定六段模板（一句话+行为变化+为什么+波及…） → 锁内容要素，不锁分段格式
-- ❌ 意图一等输入（提交时喂一句话） → why从代码证据现读
+- ❌ 固定六段模板 → 锁内容要素，不锁分段格式
+- ❌ 意图一等输入 → why从代码证据现读
 - ❌ 手工维护业务词典 → 现取最新相关代码知识
 - ❌ 纯prompt/skill实现 → 必须程序化，规则进代码
-- ❌ 注释式论述体（"该函数遍历X调用Y"） → 禁语正则拦截；讲解必须落到具体对象改前/改后的遭遇
+- ❌ 注释式论述体、逐符号说明书 → 禁语正则+形态闸拦截；小节标题禁止用符号名
 
 ## 命令设计
 
 ```
-bdiff init                扫描代码树，建镜像骨架 + manifest（不调LLM）
-bdiff sync [--all|路径…]  增量投影：变更定位→（首投先分级）→小节重写→过闸→落盘→镜像自动commit
-bdiff status              覆盖率 / 新鲜率 / 孤儿数（健康度三数字）
-bdiff diff [range]        白话diff（镜像仓库git diff的包装美化）
-bdiff read <路径>         看某文件的白话说明
-bdiff read --overview     看项目总览 PROJECT.md（脉络+核心清单+边缘一句话清单）
+bdiff sync [路径…] [---dry-run]
+    首跑：自动建影子仓库 + 装 pre-commit hook + SHADOW.md（零LLM）
+    常规：投影本次变更（工作区vs HEAD）的代码文件；讲过但内容又变的（stale）兜底重讲
+    显式路径：强制重建这几个文件的影子（跳过新鲜检查）
+bdiff status        影子统计：影子文件数 / 新鲜率 / 孤儿数 / 待重讲清单
+bdiff diff [range]  白话diff（镜像仓库git diff的包装美化）
+bdiff read <路径>   看某文件的白话说明（标注新鲜/过期）
+bdiff hook install/uninstall  手动装/卸pre-commit（sync首跑会自动装）
 ```
 
 ## md文件格式
@@ -54,64 +59,59 @@ bdiff read --overview     看项目总览 PROJECT.md（脉络+核心清单+边�
 code: src/attribution/Matcher.java
 code_hash: sha256:abcd…
 commit: a1b2c3
-generator: bdiff/0.1
+generator: bdiff/0.3
 ---
 # Matcher.java
-<文件总述：负责什么业务行为>
+<总述：解决什么业务问题、在主流程哪一步、上下游>
 
-## matchOrderByPhone()
-<人话说明，含行为/关键变量>
+## 阈值过滤机制
+<人话标题的业务主题小节：机制/为什么/坑/开关>
 
-## matchByName()
+## 黄灯降级
 …
 ```
 
 - frontmatter由程序写入，LLM不可触碰
-- 节标题=符号名，程序解析锚定，LLM只产出小节正文
-- 一句话档（brief）：只有frontmatter+总述一句话，无符号小节
+- 小节标题=人话短语（业务主题），LLM整篇一次产出（JSON：overview+sections）；**禁止**标题用符号名、按符号罗列
+- 术语首次出现就地解释；禁止裸引用外部编号（"方案2.4"要么讲清要么不提）
+- 影子仓库根说明文档命名 **SHADOW.md**（不占README.md：那是源仓库常见文件的影子位）
 
-## 分级投影（PROJECT.md + core/brief）
-
-首投 `sync --all` 且镜像无 PROJECT.md（或manifest无分级标记）时：
-
-1. **分类**（1次LLM调用）：清单**代码文件优先**（防数据文件把代码挤出清单），代码最多300个；
-   非代码文件按**目录抽样**公平分配（每目录≤10个并标注"此目录共N个"），总量最多120个。
-   **职责划分**：语义判断（core/brief/目录整体归档）全归LLM；程序只做机械保护
-   （容量上限、公平抽样、机械展开、诚实兜底），不做任何语义宣称。
-   brief契约：`{"overview": 脉络总述, "core": [核心文件], "brief": {路径或目录/: 一句话}}`，
-   目录键（以/结尾）表示"该目录下所有非代码文件都是这个性质"，程序机械展开锚定整目录。
-   路径必须来自清单，非法路径丢弃；分类失败→降级全量投影，下次--all重试。
-   抽样外文件：程序写诚实一句话档（零LLM调用）；清单内LLM未标记的非代码文件：同样兜底，
-   绝不进全投影循环（真投教训：114个快照混进清单位，LLM漏标后被逐个全投影烧掉数百次调用）；
-   截断外的代码文件：留在待同步队列照常全投影。
-2. **PROJECT.md**：镜像根总览=脉络+核心清单+边缘一句话清单，程序生成。
-3. **core**：全符号投影；**brief**：一句话档，manifest `level=brief` + hash锚定。
-4. **升级规则**：brief被diff触碰 / `sync <路径>`显式指定 → 全符号投影，level→core。
-5. **PROJECT.md不随后续diff自动更新**；重新分级=删PROJECT.md重跑`sync --all`。
-   已分级后`--all`跳过分类调用，只补missing（新文件默认core全投影）。
-
-## manifest.json（镜像仓库根）
+## 影子同步流程（cmd_sync）
 
 ```
-md路径 → { code, code_hash, commit, updated_at, level: core|brief, sections: {符号名: 状态} }
-project: { classified_at, files }   # 分级标记，旧manifest无此键=未分级
+首跑（镜像不存在）→ git init镜像 + SHADOW.md + 装hook + 空manifest落盘 → "影子已开启"
+常规：
+  diffs = 工作区 vs HEAD（hook场景=本次提交内容）
+  targets = 变更中的代码文件（is_code_file，注册表派生）
+          ∪ stale（讲过但hash不匹配：闸门失败后已提交等漏网场景）
+  删除的代码 → 影子md删除 + manifest移除
+  每个target：故事生成 → 保真闸门 → 带因重写(≤2) → 落盘 → hash锚定 → manifest逐文件落盘
+  镜像 commit（hook环境变量已剥离）
+  失败的文件：旧说明保留、hash不锚定，退出码1（hook不阻断，提示补跑）
+```
+
+## manifest.json（影子仓库根）
+
+```
+md路径 → { code, code_hash, commit, updated_at, sections: [小节标题…] }
 ```
 
 ## 保真闸门（validators，全部机器可查）
 
 1. **禁语正则**："该函数/此方法/这段逻辑/本文件/该方法"开头句 → FAIL
 2. **证据链**：md中引用的符号名/文件路径必须真实存在于对应代码文件或diff → 编造即FAIL
-3. **小节覆盖**：代码diff触及的符号（来自 `git diff -U0` hunk头 + 语言adapter解析）必须都有对应更新小节 → 漏即FAIL
-4. **结构闸**：涉及行为变更的小节必须含"改前/改后"表述
+3. **覆盖闸**：变更触及的符号必须出现在整篇讲述中 → 漏讲即FAIL
+4. **结构闸**：涉及行为变更的文件必须含"改前/改后"表述
 5. **句长检查**：超长句标红（告警级，不阻断）
-6. **LLM产出契约**：结构化返回（JSON：每小节正文），解析失败即重试
-7. quiz独立会话判卷 → **二期**
+6. **形态闸**：小节标题与符号名相同 → FAIL（防说明书化回潮）
+7. **LLM产出契约**：结构化返回（JSON：overview+sections），解析失败即重试
+8. quiz独立会话判卷 → **二期**
 
 ## 技术选型
 
 - Python ≥3.10；核心零第三方依赖（git走subprocess，HTTP走urllib）
 - 配置：`~/.bdiff/config.toml` + 环境变量覆盖（`BDIFF_API_BASE` / `BDIFF_API_KEY` / `BDIFF_MODEL`）
-- 语言支持：LanguageAdapter架构+注册表唯一事实源（langs.py）。一期Python（缩进规则）/C系大括号规则（java/kt/cs/ts/js/go/c/cpp…，尽力匹配）；未注册语言降级为仅文件级总述（诚实标注无小节）。"代码文件"概念（镜像命名、manifest键、引用搜索pathspec）全部从注册表派生，新增适配器一处生效
+- 语言支持：LanguageAdapter架构+注册表唯一事实源（langs.py）。一期Python（缩进规则）/C系大括号规则（java/kt/cs/ts/js/go/c/cpp…，尽力匹配）。"代码文件"概念（投影范围、镜像命名、manifest键、引用搜索pathspec）全部从注册表派生
 
 ## 模块布局
 
@@ -120,26 +120,27 @@ bdiff/
 ├── DESIGN.md            ← 本文件
 ├── pyproject.toml       ← console_scripts: bdiff
 ├── src/bdiff/
-│   ├── cli.py           子命令分发
+│   ├── cli.py           子命令分发（sync/status/diff/read/hook）
 │   ├── config.py        TOML+env
-│   ├── gitrepo.py       git subprocess封装（代码仓库+镜像仓库）
-│   ├── manifest.py      manifest读写、hash锚定
-│   ├── langs/           base + python + java adapter
+│   ├── gitrepo.py       git subprocess封装（hook环境变量剥离在此统一做）
+│   ├── manifest.py      manifest读写、hash锚定、健康度
+│   ├── langs.py         语言适配器注册表（唯一事实源）
 │   ├── context.py       现取上下文收集
 │   ├── llm.py           OpenAI兼容客户端（urllib、超时、重试）
-│   ├── prompts.py       生成/重写prompt模板（六要素+禁论述体规则）
+│   ├── prompts.py       故事生成/重写prompt模板
 │   ├── validators.py    保真闸门
-│   ├── mirror.py        镜像md读写、frontmatter、小节锚定
-│   └── commands/        init/sync/status/diff/read
-└── tests/               单测（不依赖网络，LLM调用全部mock）+ 端到端
+│   ├── mirror.py        影子md读写、frontmatter、整篇故事落盘
+│   └── commands/        sync/status/diff/read/hook
+└── tests/               单测（不依赖网络，LLM调用全部FakeLLM脚本）+ 端到端
 ```
 
 ## 效果闸门（本项目自身的验收）
 
 - 闸门失败路径全有单测
-- 真实样例仓库端到端：init→改代码→sync→镜像diff可读、status数字正确
+- 端到端：首跑→改代码→sync→影子commit可读、status数字正确（tests + testdata/run_demo.py）
+- hook环境隔离回归测试（GIT_INDEX_FILE泄漏 → 源仓库index污染）
 - 白话质量度量（二期quiz）：独立会话只读白话答题的命中率
 
 ## 二期（明确不做进一期）
 
-quiz判卷、文件重命名/拆分的映射迁移提示、更多语言adapter、bdiff log/serve
+quiz判卷、文件重命名/拆分的映射迁移提示、更多语言adapter、bdiff log/serve、按需项目速览（`bdiff overview`：读现影子拼项目地图，非首投）

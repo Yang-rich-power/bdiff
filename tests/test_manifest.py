@@ -1,4 +1,4 @@
-"""hash锚定与manifest健康度：过期/缺失/孤儿全是机器事实。"""
+"""hash锚定与manifest健康度：过期/孤儿全是机器事实；影子模型不追求全覆盖。"""
 import json
 
 from pathlib import Path
@@ -47,13 +47,14 @@ def test_孤儿_代码删除后(tmp_path):
     assert health["orphans"] == 1
 
 
-def test_未覆盖_代码有镜像无(tmp_path):
+def test_未覆盖_代码有镜像无_影子模型不算缺口(tmp_path):
     mirror = tmp_path / "demo.blang"
     mirror.mkdir()
     m = Manifest.load(mirror)
     health = m.health(tmp_path, {"src/new.py": "sha256:h"})
-    assert health["missing"] == ["src/new.py"]
-    assert health["coverage"] == 0.0
+    # 影子模型：没被提交触碰过的文件没有影子，是诚实不是缺口
+    assert "missing" not in health
+    assert health["stale"] == []
 
 
 def test_持久化_roundtrip(tmp_path):
@@ -67,36 +68,24 @@ def test_持久化_roundtrip(tmp_path):
     assert e and e.code_hash == "sha256:h1" and set(e.sections) == {"f", "g"}
 
 
-def test_level与project_roundtrip(tmp_path):
-    mirror = tmp_path / "demo.blang"
-    mirror.mkdir()
-    m = Manifest.load(mirror)
-    m.set_entry("src/util.py", "sha256:h", "c", [], level="brief")
-    m.set_entry("src/main.py", "sha256:h2", "c", ["f"])
-    m.project = {"classified_at": "t", "files": 2}
-    m.save()
-    m2 = Manifest.load(mirror)
-    assert m2.get("src/util.md").level == "brief"
-    assert m2.get("src/main.md").level == "core"
-    assert m2.project == {"classified_at": "t", "files": 2}
-
-
-def test_旧版manifest兼容_无level与project(tmp_path):
+def test_旧版manifest兼容_多出的level与project字段被忽略(tmp_path):
     mirror = tmp_path / "demo.blang"
     mirror.mkdir()
     old = {
         "generator": "bdiff/0.1",
+        "project": {"classified_at": "t", "files": 2},
         "entries": {
             "src/x.md": {
                 "code": "src/x.py", "code_hash": "h", "commit": "c",
-                "updated_at": "t", "sections": {},
+                "updated_at": "t", "level": "brief", "sections": {},
             }
         },
     }
     (mirror / "manifest.json").write_text(json.dumps(old), encoding="utf-8")
     m = Manifest.load(mirror)
-    assert m.entries["src/x.md"].level == "core"  # 旧档默认core
-    assert m.project is None
+    e = m.entries["src/x.md"]
+    assert e.code == "src/x.py" and e.code_hash == "h"
+    assert not hasattr(e, "level") and not hasattr(m, "project")  # 旧字段彻底退场
 
 
 def test_代码扩展名注册表是唯一事实源(tmp_path):

@@ -1,7 +1,7 @@
 """语言adapter：符号区间与diff触及定位；镜像小节锚定：只重写受影响小节。"""
 from bdiff.gitrepo import FileDiff, Hunk
 from bdiff.langs import PythonAdapter, JavaAdapter, adapter_for, precise_touched
-from bdiff.mirror import MirrorDoc, rewrite_sections
+from bdiff.mirror import MirrorDoc
 
 PY_SRC = (
     "import os\n"
@@ -98,17 +98,18 @@ class TestMirrorSections:
         assert doc.sections["a()"] == "旧A正文。"
         assert doc.section_order == ["a()", "b()"]
 
-    def test_只重写目标小节_其余原样(self):
-        new_text, applied = rewrite_sections(self.DOC, {"a()": "全新A。"})
-        assert applied == ["a()"]
-        assert "全新A。" in new_text
-        assert "旧B正文。" in new_text  # 未触及小节一字节不动
-        assert "code_hash: sha256:aa" in new_text  # frontmatter不动
-
-    def test_新符号追加(self):
-        new_text, applied = rewrite_sections(self.DOC, {"c()": "新C。"})
-        assert applied == ["c()"]
-        assert "## c()" in new_text
+    def test_write_story整篇替换_保留frontmatter(self, tmp_path):
+        from bdiff.mirror import Mirror
+        (tmp_path / "src").mkdir()
+        (tmp_path / "src" / "x.md").write_text(self.DOC, encoding="utf-8")
+        m = Mirror(tmp_path)
+        m.write_story("src/x.py", "新总述。", {"双路径开关": "新正文。"})
+        text = (tmp_path / "src" / "x.md").read_text(encoding="utf-8")
+        doc = MirrorDoc.parse(text)
+        assert doc.overview == "新总述。"
+        assert doc.sections == {"双路径开关": "新正文。"}
+        assert doc.code_hash == "sha256:aa"  # frontmatter不动
+        assert "旧B正文" not in text  # 整篇替换：旧小节不残留
 
     def test_frontmatter程序写入_LLM不可触碰(self):
         doc = MirrorDoc.parse(self.DOC)

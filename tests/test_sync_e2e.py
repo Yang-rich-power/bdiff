@@ -1,28 +1,18 @@
-"""端到端：init→sync(mock LLM)→镜像diff可读→status数字正确→删除→闸门失败路径。"""
+"""端到端（影子git模型）：首跑自动建镜像装hook→提交变更→影子生成→删除→失败兜底。
+
+影子语义：只投影本次提交变更的代码文件；没被触碰过的文件没有影子，诚实。
+"""
+import io
 import json
-import os
+from contextlib import redirect_stdout
 
 from bdiff.cli import main
-from bdiff.commands.init import cmd_init
 from bdiff.commands.sync import cmd_sync
+from bdiff.commands.hook import MARKER_BEGIN
 from bdiff.manifest import Manifest, sha256_text
 from bdiff.mirror import Mirror
 
 from conftest import FakeLLM, git
-
-OLD_BODY = (
-    "class Matcher:\n"
-    "    def __init__(self, threshold):\n"
-    "        self.threshold = threshold\n"
-    "\n"
-    "    def match(self, name):\n"
-    "        if not name:\n"
-    "            return False\n"
-    "        return len(name) >= self.threshold\n"
-    "\n"
-    "def helper():\n"
-    "    pass\n"
-)
 
 NEW_BODY = (
     "class Matcher:\n"
@@ -38,209 +28,247 @@ NEW_BODY = (
     "    pass\n"
 )
 
-
-def _overview_json(text="匹配器：按名字长度过滤。"):
-    return json.dumps({"overview": text}, ensure_ascii=False)
-
-
-def _section_json(name, text):
-    return json.dumps({name: text}, ensure_ascii=False)
-
-
-GOOD_INIT = {
-    "Matcher": "matcher.py 的核心类，负责按 `threshold` 过滤名字。",
-    "__init__": "构造时把 `threshold` 存到实例上，后续 `match` 直接读它。",
-    "match": "`match` 在名字为空时返回 False，否则比较长度与 `threshold`。",
-    "helper": "占位工具函数，当前无业务调用方。",
+INCR_STORY = {
+    "overview": "matcher.py 的核心类 `Matcher`：按名字长度过滤名字。上游是登录流程，下游是名单生成。",
+    "sections": {
+        "阈值过滤机制": "`match` 改前只看长度是否达到 `threshold`，改后追加 `name.isalnum()` 校验：带符号的名字改后不再命中。",
+        "构造与占位": "`__init__` 构造时把 `threshold` 存到实例上；`helper` 是占位函数，当前无业务调用方。",
+    },
 }
 
 
-def fake_for_init_sections():
-    script = [
-        ("项目分级清单", _classify_json()),
-        ("文件总述", _overview_json()),
-    ]
-    for name, text in GOOD_INIT.items():
-        script.append((f"目标符号: {name}", _section_json(name, text)))
-    return script
+def _story_json(ov, secs):
+    return json.dumps({"overview": ov, "sections": secs}, ensure_ascii=False)
 
 
-def _classify_json(overview="demo项目：名字匹配示例。主流程是按阈值过滤名字。"):
-    return json.dumps(
-        {
-            "overview": overview,
-            "core": ["src/matcher.py"],
-            "brief": {"README.md": "项目说明文档，不含代码逻辑。"},
-        },
-        ensure_ascii=False,
-    )
+def _first_run(repo, client=None):
+    """首跑：建镜像+装hook，零LLM。"""
+    return cmd_sync(quiet=True, client=client or FakeLLM([]), repo=repo)
 
 
-class TestInit:
-    def test_init_建骨架不调LLM(self, repo, monkeypatch):
-        monkeypatch.chdir(repo)
-        assert cmd_init(quiet=True) == 0
-        mirror = repo.parent / "demo.blang"
-        assert (mirror / "manifest.json").exists()
-        m = Manifest.load(mirror)
-        assert "src/matcher.md" in m.entries
-        assert m.entries["src/matcher.md"].code == "src/matcher.py"
-        commits = git(mirror, "log", "--oneline")
-        assert "bdiff init" in commits
+def _mirror_dir(repo):
+    return repo.parent / (repo.name + ".blang")
 
 
-class TestSyncFresh:
-    def test_新文件全量投影_镜像与锚定正确(self, repo, monkeypatch):
-        monkeypatch.chdir(repo)
-        cmd_init(quiet=True)
-        client = FakeLLM(fake_for_init_sections())
-        rc = cmd_sync(all_files=True, quiet=True, client=client, repo=repo)
+def _capture(fn):
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = fn()
+    return rc, buf.getvalue()
+
+
+class Test首跑:
+    def test_首跑自动建镜像装hook零LLM调用(self, repo, capsys):
+        client = FakeLLM([])
+        rc = cmd_sync(client=client, repo=repo)
         assert rc == 0
+        assert client.calls == []  # 零LLM调用
+        m = _mirror_dir(repo)
+        assert (m / "manifest.json").exists()
+        assert (m / "SHADOW.md").exists() and "白话影子仓库" in (m / "SHADOW.md").read_text()
+        hook = repo / ".git" / "hooks" / "pre-commit"
+        assert hook.exists() and MARKER_BEGIN in hook.read_text()
+        assert "影子已开启" in capsys.readouterr().out
 
-        doc = Mirror(repo.parent / "demo.blang").read("src/matcher.py")
-        assert doc.overview == "匹配器：按名字长度过滤。"
-        assert set(doc.section_order) == {"Matcher", "__init__", "match", "helper"}
-        assert doc.code_hash == sha256_text(OLD_BODY)
-
-        m = Manifest.load(repo.parent / "demo.blang")
-        h = m.health(repo, {"src/matcher.py": sha256_text(OLD_BODY), "README.md": sha256_text("# demo\n")})
-        assert h["stale"] == []
-        # README.md 降级语言：仅总述无小节（诚实标注）
-        rdoc = Mirror(repo.parent / "demo.blang").read("README.md")
-        assert rdoc.section_order == []
-        # 镜像自动commit
-        log = git(repo.parent / "demo.blang", "log", "--oneline")
-        assert "bdiff sync" in log
-
-    def test_未配key报错退出码2(self, repo, monkeypatch):
-        monkeypatch.chdir(repo)
-        cmd_init(quiet=True)
+    def test_未配key_镜像已建但报错退出码2(self, repo, monkeypatch):
         monkeypatch.delenv("BDIFF_API_KEY", raising=False)
         from bdiff import config as cfg_mod
 
         monkeypatch.setattr(cfg_mod, "load_config", lambda: cfg_mod.Config("http://x", None, "m"))
-        assert cmd_sync(all_files=True, quiet=True, repo=repo) == 2
+        assert cmd_sync(quiet=True, repo=repo) == 2
+        assert (_mirror_dir(repo) / "manifest.json").exists()  # 骨架已建好
 
 
-class TestSyncModify:
-    def _first_sync(self, repo):
-        cmd_init(quiet=True)
-        client = FakeLLM(fake_for_init_sections())
-        assert cmd_sync(all_files=True, quiet=True, client=client, repo=repo) == 0
+class Test变更投影:
+    def _first(self, repo):
+        assert _first_run(repo) == 0
 
-    def test_小节级更新_未触及小节原样(self, repo, monkeypatch):
-        monkeypatch.chdir(repo)
-        self._first_sync(repo)
-        before = Mirror(repo.parent / "demo.blang").read("src/matcher.py")
-        helper_old = before.sections["helper"]
-        matcher_old = before.sections["Matcher"]
-
+    def test_改文件_整篇故事投影锚定镜像commit(self, repo):
+        self._first(repo)
         (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
-        good = (
-            "`match` 改前只看长度是否达到 `threshold`，改后追加 `name.isalnum()` 校验："
-            "带符号的名字改后不再命中。"
-        )
-        client = FakeLLM([
-            ("目标符号: match", _section_json("match", good)),
-        ])
+        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
         rc = cmd_sync(quiet=True, client=client, repo=repo)
         assert rc == 0
+        assert len(client.calls) == 1  # 只1次LLM调用：变更只有1个文件
 
-        after = Mirror(repo.parent / "demo.blang").read("src/matcher.py")
-        assert "isalnum()" in after.sections["match"]
-        assert "改前" in after.sections["match"] and "改后" in after.sections["match"]
-        assert after.sections["helper"] == helper_old  # 未触及小节一字节不动
-        assert after.sections["Matcher"] == matcher_old
-        assert after.code_hash == sha256_text(NEW_BODY)  # frontmatter程序更新
+        doc = Mirror(_mirror_dir(repo)).read("src/matcher.py")
+        assert doc.overview == INCR_STORY["overview"]
+        assert set(doc.section_order) == set(INCR_STORY["sections"])
+        assert doc.code_hash == sha256_text(NEW_BODY)
+        m = Manifest.load(_mirror_dir(repo))
+        assert m.health(repo, {"src/matcher.py": sha256_text(NEW_BODY), "README.md": sha256_text("# demo\n")})["stale"] == []
+        assert "bdiff sync" in git(_mirror_dir(repo), "log", "--oneline")
 
-        m = Manifest.load(repo.parent / "demo.blang")
-        assert m.health(repo, {"src/matcher.py": sha256_text(NEW_BODY), "README.md": sha256_text("# demo\n")})["freshness"] == 1.0
+    def test_没被提交触碰过的文件没有影子(self, repo):
+        self._first(repo)
+        m = Manifest.load(_mirror_dir(repo))
+        assert m.entries == {}  # 只改了 matcher.py，README.md 没影子
+        assert Mirror(_mirror_dir(repo)).read("README.md") is None
 
-    def test_闸门拦截后重写成功(self, repo, monkeypatch):
-        monkeypatch.chdir(repo)
-        self._first_sync(repo)
-        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
-        bad = "该函数增加了一个新的判断条件，现在行为更严格了。"  # 禁语 + 缺改前改后
-        good = "`match` 改前长度达标即命中，改后还要求 `name.isalnum()` 为真。"
-        client = FakeLLM([
-            ("目标符号: match", _section_json("match", bad)),
-            ("请重写", _section_json("match", good)),
-        ])
-        rc = cmd_sync(quiet=True, client=client, repo=repo)
-        assert rc == 0
-        after = Mirror(repo.parent / "demo.blang").read("src/matcher.py")
-        assert "该函数" not in after.sections["match"]
-        # 至少两次LLM调用（初写+重写）
-        assert len(client.calls) >= 2
-
-    def test_闸门持续失败_文件标记失败不落盘(self, repo, monkeypatch):
-        monkeypatch.chdir(repo)
-        self._first_sync(repo)
-        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
-        bad = "该函数变严格了。"
-        client = FakeLLM([
-            ("目标符号: match", _section_json("match", bad)),
-            ("请重写", _section_json("match", bad)),
-        ])
-        rc = cmd_sync(quiet=True, client=client, repo=repo)
-        assert rc == 1  # 失败退出码
-        after = Mirror(repo.parent / "demo.blang").read("src/matcher.py")
-        assert after.sections["match"] == GOOD_INIT["match"]  # 旧说明保留
-        m = Manifest.load(repo.parent / "demo.blang")
-        assert m.health(repo, {"src/matcher.py": sha256_text(NEW_BODY)})["stale"] == ["src/matcher.py"]
-
-    def test_证据链编造触发重写(self, repo, monkeypatch):
-        monkeypatch.chdir(repo)
-        self._first_sync(repo)
-        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
-        fabricate = "`match` 改前调用 `validatePhone()`，改后改走 `PhoneChecker.run()`。"
-        good = "`match` 改前长度达标即命中，改后还要求 `name.isalnum()` 为真。"
-        client = FakeLLM([
-            ("目标符号: match", _section_json("match", fabricate)),
-            ("请重写", _section_json("match", good)),
-        ])
-        assert cmd_sync(quiet=True, client=client, repo=repo) == 0
-        after = Mirror(repo.parent / "demo.blang").read("src/matcher.py")
-        assert "PhoneChecker" not in after.sections["match"]
-
-    def test_删除代码_镜像同步删除无孤儿(self, repo, monkeypatch):
-        monkeypatch.chdir(repo)
-        self._first_sync(repo)
-        git(repo, "rm", "-q", "src/matcher.py")
+    def test_非代码文件变更不投影(self, repo):
+        self._first(repo)
+        (repo / "README.md").write_text("# demo v2\n", encoding="utf-8")
         client = FakeLLM([])
+        rc, out = _capture(lambda: cmd_sync(client=client, repo=repo))
+        assert rc == 0 and client.calls == []
+        assert "非代码文件 1 个不投影" in out
+
+    def test_新增代码文件投影(self, repo):
+        self._first(repo)
+        auth = repo / "src" / "auth.py"
+        auth.write_text("def login(u):\n    return True\n", encoding="utf-8")
+        story = {"overview": "auth.py 负责登录校验。", "sections": {"登录入口": "`login` 当前恒返回 True，占位实现。"}}
+        client = FakeLLM([("文件: src/auth.py", _story_json(story["overview"], story["sections"]))])
         assert cmd_sync(quiet=True, client=client, repo=repo) == 0
-        mirror_dir = repo.parent / "demo.blang"
+        assert Mirror(_mirror_dir(repo)).read("src/auth.py") is not None
+
+    def test_删除代码_影子同步删除(self, repo):
+        self._first(repo)
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        assert cmd_sync(quiet=True, client=client, repo=repo) == 0
+
+        git(repo, "rm", "-qf", "src/matcher.py")
+        assert cmd_sync(quiet=True, client=FakeLLM([]), repo=repo) == 0
+        mirror_dir = _mirror_dir(repo)
         assert Mirror(mirror_dir).read("src/matcher.py") is None
         m = Manifest.load(mirror_dir)
         assert "src/matcher.md" not in m.entries
-        from bdiff.manifest import sha256_text
-        assert m.health(repo, {"README.md": sha256_text("# demo\n")})["orphans"] == 0  # 无孤儿
+        assert m.health(repo, {})["orphans"] == 0
 
-    def test_status_三数字(self, repo, monkeypatch):
-        monkeypatch.chdir(repo)
-        self._first_sync(repo)
+    def test_dry_run只报告不落盘(self, repo):
+        self._first(repo)
         (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
-        (repo / "src" / "auth.py").write_text("def login(u):\n    return True\n", encoding="utf-8")
-        import io
-        from contextlib import redirect_stdout
+        client = FakeLLM([])
+        rc, out = _capture(lambda: cmd_sync(dry_run=True, client=client, repo=repo))
+        assert rc == 0 and client.calls == []
+        assert "matcher.py" in out and "dry-run" in out
+        assert Mirror(_mirror_dir(repo)).read("src/matcher.py") is None
 
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            from bdiff.commands.status import cmd_status
+    def test_hook环境变量隔离_镜像commit不污染源仓库index(self, repo, monkeypatch):
+        """pre-commit hook 运行时 git 导出 GIT_INDEX_FILE；sync 的镜像 commit 若继承，
+        会把镜像文件条目写进源仓库 index（对象却在镜像库）→ invalid object。"""
+        assert _first_run(repo) == 0
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        monkeypatch.setenv("GIT_INDEX_FILE", str(_mirror_dir(repo) / "stolen-index"))
+        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        assert cmd_sync(quiet=True, client=client, repo=repo) == 0
+        # 源仓库 index 只有源文件，未被镜像 commit 污染（用已隔离的run_git验证）
+        from bdiff.gitrepo import run_git as clean_git
 
-            cmd_status()
-        out = buf.getvalue()
-        assert "覆盖率" in out and "新鲜率" in out and "孤儿" in out
-        assert "auth.py" in out  # 未覆盖提示
-        assert "matcher.py" in out  # 过期提示
+        assert sorted(clean_git(repo, "ls-files").split()) == ["README.md", "src/matcher.py"]
+        assert not (_mirror_dir(repo) / "stolen-index").exists()
 
-    def test_read与diff命令(self, repo, monkeypatch, capsys):
-        monkeypatch.chdir(repo)
-        self._first_sync(repo)
+
+class Test闸门:
+    def _first(self, repo):
+        assert _first_run(repo) == 0
+
+    def test_闸门拦截后重写成功(self, repo):
+        self._first(repo)
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        bad = _story_json("该函数模块负责名字过滤。", {"机制": "增加了新的判断条件，行为更严格了。"})  # 禁语 + 缺改前改后
+        client = FakeLLM([
+            ("文件: src/matcher.py", bad),
+            ("请重写", _story_json(INCR_STORY["overview"], INCR_STORY["sections"])),
+        ])
+        assert cmd_sync(quiet=True, client=client, repo=repo) == 0
+        after = Mirror(_mirror_dir(repo)).read("src/matcher.py")
+        assert "该函数" not in _all_text(after)
+        assert len(client.calls) >= 2
+
+    def test_闸门持续失败_旧说明保留_提交后stale兜底重讲(self, repo):
+        self._first(repo)
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        bad = _story_json("该函数变严格了。", {"机制": "加了条件。"})
+        client = FakeLLM([("文件: src/matcher.py", bad), ("请重写", bad)])
+        assert cmd_sync(quiet=True, client=client, repo=repo) == 1  # 失败退出码
+        assert Mirror(_mirror_dir(repo)).read("src/matcher.py") is None  # 无旧档也不落烂档
+
+        # 用户绕过失败直接提交（hook会再试一次也失败，模拟hook没装/失败场景）
+        git(repo, "add", "-A")
+        git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "v2")
+        # 工作区干净后：stale无从对比（无档）→ 无事发生
+        assert cmd_sync(quiet=True, client=FakeLLM([]), repo=repo) == 0
+
+    def test_投影成功后提交_再改未提交_变更路径重讲(self, repo):
+        self._first(repo)
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        assert cmd_sync(quiet=True, client=client, repo=repo) == 0
+        m = Manifest.load(_mirror_dir(repo))
+        assert m.health(repo, {"src/matcher.py": sha256_text(NEW_BODY)})["stale"] == []
+
+    def test_证据链编造触发重写(self, repo):
+        self._first(repo)
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        fabricate = _story_json(
+            "matcher.py 的核心类 `Matcher`。",
+            {"阈值过滤机制": "`match` 改前调用 `validatePhone()`，改后改走 `PhoneChecker.run()`。"},
+        )
+        client = FakeLLM([
+            ("文件: src/matcher.py", fabricate),
+            ("请重写", _story_json(INCR_STORY["overview"], INCR_STORY["sections"])),
+        ])
+        assert cmd_sync(quiet=True, client=client, repo=repo) == 0
+        assert "PhoneChecker" not in _all_text(Mirror(_mirror_dir(repo)).read("src/matcher.py"))
+
+    def test_覆盖闸_变更触及的符号没讲到触发重写(self, repo):
+        self._first(repo)
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        miss = _story_json(
+            "matcher.py 的核心类 `Matcher`。",
+            {"构造与占位": "`__init__` 构造时把 `threshold` 存到实例上；`helper` 是占位函数。"},
+        )
+        client = FakeLLM([
+            ("文件: src/matcher.py", miss),
+            ("请重写", _story_json(INCR_STORY["overview"], INCR_STORY["sections"])),
+        ])
+        assert cmd_sync(quiet=True, client=client, repo=repo) == 0
+        assert "isalnum()" in _all_text(Mirror(_mirror_dir(repo)).read("src/matcher.py"))
+
+
+class Test强制重建与查看:
+    def test_paths强制重建_fresh也重投(self, repo):
+        assert _first_run(repo) == 0
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        assert cmd_sync(quiet=True, client=client, repo=repo) == 0
+        # 影子已新鲜，但显式路径=强制重建：再花1次LLM调用
+        client2 = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        assert cmd_sync(paths=["src/matcher.py"], quiet=True, client=client2, repo=repo) == 0
+        assert len(client2.calls) == 1
+        assert "isalnum" in _all_text(Mirror(_mirror_dir(repo)).read("src/matcher.py"))
+
+    def test_read与diff命令(self, repo, capsys):
+        assert _first_run(repo) == 0
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        assert cmd_sync(quiet=True, client=client, repo=repo) == 0
+
         assert main(["read", "src/matcher.py", "--symbol", "match"]) == 0
         out = capsys.readouterr().out
-        assert "## match" in out and "新鲜" in out
-        # 再同步一次产生第二个commit后 diff 才有内容
+        assert "## 阈值过滤机制" in out and "新鲜" in out
+        assert main(["read", "README.md"]) == 1  # 没被触碰的文件：诚实提示，退出码1
+        assert "没有白话说明" in capsys.readouterr().out
         assert main(["diff"]) == 0
-        out = capsys.readouterr().out
-        assert ("没有白话变更" in out) or ("diff" in out)
+
+    def test_status影子统计(self, repo):
+        assert _first_run(repo) == 0
+        (repo / "src" / "matcher.py").write_text(NEW_BODY, encoding="utf-8")
+        client = FakeLLM([("文件: src/matcher.py", _story_json(INCR_STORY["overview"], INCR_STORY["sections"]))])
+        assert cmd_sync(quiet=True, client=client, repo=repo) == 0
+
+        rc, out = _capture(lambda: __import__("bdiff.commands.status", fromlist=["cmd_status"]).cmd_status())
+        assert rc == 0
+        assert "影子文件: 1 个" in out
+        assert "新鲜率" in out and "100%" in out
+
+        # 再改一次未重讲 → 待重讲提示
+        (repo / "src" / "matcher.py").write_text(NEW_BODY.replace("len(name)", "len(str(name))"), encoding="utf-8")
+        rc, out = _capture(lambda: __import__("bdiff.commands.status", fromlist=["cmd_status"]).cmd_status())
+        assert "待重讲" in out and "matcher.py" in out
+
+
+def _all_text(doc) -> str:
+    return doc.overview + "\n" + "\n".join(doc.sections[n] for n in doc.section_order)

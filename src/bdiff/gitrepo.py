@@ -1,6 +1,7 @@
 """git subprocess 封装：同时服务代码仓库与镜像仓库。核心零第三方依赖。"""
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -10,26 +11,34 @@ class GitError(RuntimeError):
     pass
 
 
+#: hook 环境隔离：pre-commit hook 运行时 git 会导出这些变量（如 GIT_INDEX_FILE 指向源仓库
+#: 的 index）。bdiff 的子 git 操作若继承它们，对镜像仓库的 add/commit 会把条目写进源仓库
+#: 的 index、对象却落在镜像库——产生 invalid object 损坏。子进程一律剥掉。
+_GIT_ENV_STRIP = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+)
+
+
+def _run_git_raw(repo: Path, args: list[str]) -> subprocess.CompletedProcess:
+    """底层git执行：剥掉hook环境变量（见 _GIT_ENV_STRIP）。全部git调用走这里。"""
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP}
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, env=env)
+
+
 def run_git(repo: Path, *args: str, check: bool = True) -> str:
-    proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    proc = _run_git_raw(repo, list(args))
+    proc.stdout = proc.stdout.decode("utf-8", "replace") if isinstance(proc.stdout, bytes) else proc.stdout
+    proc.stderr = proc.stderr.decode("utf-8", "replace") if isinstance(proc.stderr, bytes) else proc.stderr
     if check and proc.returncode != 0:
         raise GitError(f"git {' '.join(args)} 失败:\n{proc.stderr.strip() or proc.stdout.strip()}")
     return proc.stdout
 
 
 def is_git_repo(path: Path) -> bool:
-    proc = subprocess.run(
-        ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
-        capture_output=True,
-        text=True,
-    )
-    return proc.returncode == 0 and proc.stdout.strip() == "true"
+    proc = _run_git_raw(path, ["rev-parse", "--is-inside-work-tree"])
+    out = proc.stdout.decode("utf-8", "replace") if isinstance(proc.stdout, bytes) else proc.stdout
+    return proc.returncode == 0 and out.strip() == "true"
 
 
 def init_repo(path: Path) -> None:
@@ -38,10 +47,11 @@ def init_repo(path: Path) -> None:
 
 
 def head_commit(repo: Path) -> str | None:
-    proc = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True)
+    proc = _run_git_raw(repo, ["rev-parse", "HEAD"])
     if proc.returncode != 0:
         return None
-    return proc.stdout.strip()[:12]
+    out = proc.stdout.decode("utf-8", "replace") if isinstance(proc.stdout, bytes) else proc.stdout
+    return out.strip()[:12]
 
 
 @dataclass(frozen=True)
@@ -180,12 +190,14 @@ def diff_worktree(repo: Path, paths: list[str] | None = None, staged: bool = Fal
 
 def commit(repo: Path, message: str) -> str:
     run_git(repo, "add", "-A")
-    proc = subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", message], capture_output=True, text=True)
+    proc = _run_git_raw(repo, ["commit", "-q", "-m", message])
     if proc.returncode != 0:
-        # 无变化时 commit 失败是正常的
-        if "nothing to commit" in proc.stdout + proc.stderr:
+        out = proc.stdout.decode("utf-8", "replace")
+        err = proc.stderr.decode("utf-8", "replace")
+        # 无变化时 commit 失败是正常的（提示在stdout）
+        if "nothing to commit" in out + err:
             return head_commit(repo) or ""
-        raise GitError(f"commit 失败: {proc.stderr.strip()}")
+        raise GitError(f"commit 失败: {err.strip() or out.strip()}")
     return head_commit(repo) or ""
 
 
@@ -216,14 +228,14 @@ def _ls_files(repo: Path, others: bool = False) -> list[str]:
     cmd = ["ls-files", "-z"]
     if others:
         cmd = ["ls-files", "-z", "--others", "--exclude-standard"]
-    proc = subprocess.run(["git", "-C", str(repo), *cmd], capture_output=True)
+    proc = _run_git_raw(repo, cmd)
     if proc.returncode != 0:
         return []
     return [s for s in proc.stdout.decode("utf-8", "replace").split("\0") if s]
 
 
 def _read_head_bytes(repo: Path, rel: str) -> bytes:
-    proc = subprocess.run(["git", "-C", str(repo), "show", f"HEAD:{rel}"], capture_output=True)
+    proc = _run_git_raw(repo, ["show", f"HEAD:{rel}"])
     if proc.returncode == 0:
         return proc.stdout
     try:

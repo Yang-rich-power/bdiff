@@ -1,10 +1,10 @@
-"""镜像 md 读写：frontmatter 程序写入（LLM不可触碰），小节按 `## 符号名` 锚定。
+"""镜像 md 读写：frontmatter 程序写入（LLM不可触碰），正文 = 业务故事（总述 + 主题小节）。
 
-sync 只重写受影响小节，禁止整文件重写——保证镜像 git diff 干净对应代码 diff。
+故事型投影：变更文件整篇重写（LLM 一次讲完），未变更文件一个字节不碰——
+镜像 git diff 依然只出现在真正变更的文件上。
 """
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,7 +18,7 @@ class MirrorDoc:
     code_path: str
     code_hash: str = ""
     commit: str = ""
-    generator: str = "bdiff/0.1"
+    generator: str = "bdiff/0.3"
     overview: str = ""  # 文件总述（# 标题下、第一个 ## 之前）
     sections: dict[str, str] = field(default_factory=dict)  # 符号名 → 正文
     section_order: list[str] = field(default_factory=list)
@@ -96,27 +96,6 @@ class MirrorDoc:
         return "\n".join(out).rstrip("\n") + "\n"
 
 
-_SECT_HEAD = re.compile(r"^## (.+)$")
-
-
-def rewrite_sections(text: str, updates: dict[str, str]) -> tuple[str, list[str]]:
-    """原位替换已有小节正文；新符号追加。返回(新文本, 实际写入的小节名)。
-
-    这是"只重写受影响小节"的机械保证：未提到的小节一字节不动。
-    """
-    doc = MirrorDoc.parse(text)
-    applied: list[str] = []
-    for name, body in updates.items():
-        if name in doc.sections:
-            doc.sections[name] = body.strip("\n")
-            applied.append(name)
-        else:
-            doc.sections[name] = body.strip("\n")
-            doc.section_order.append(name)
-            applied.append(name)
-    return doc.render(), applied
-
-
 class Mirror:
     """镜像仓库目录的文件操作。"""
 
@@ -137,40 +116,16 @@ class Mirror:
             return None
         return MirrorDoc.parse(p.read_text(encoding="utf-8"))
 
-    def write_sections(self, code_rel: str, updates: dict[str, str]) -> list[str]:
-        """只重写 updates 里的小节，其余原样保留。返回实际写入的小节名。"""
-        p = self.path_for(code_rel)
-        if p.exists():
-            text = p.read_text(encoding="utf-8")
-        else:
-            doc = MirrorDoc(code_path=code_rel)
-            doc.overview = "（文件总述待补：尚未运行针对此文件的同步）"
-            text = doc.render()
-        new_text, applied = rewrite_sections(text, updates)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(new_text, encoding="utf-8")
-        return applied
-
-    def write_overview(self, code_rel: str, overview: str) -> None:
-        p = self.path_for(code_rel)
+    def write_story(self, code_rel: str, overview: str, sections: dict[str, str]) -> None:
+        """整篇故事落盘：总述 + 全部小节整体替换（保留 frontmatter）。"""
         doc = self.read(code_rel) or MirrorDoc(code_path=code_rel)
+        doc.code_path = code_rel
         doc.overview = overview.strip("\n")
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(doc.render(), encoding="utf-8")
-
-    def write_brief(self, code_rel: str, overview: str) -> None:
-        """一句话档：只有总述、无符号小节。分级投影的边缘文件形态。"""
-        doc = MirrorDoc(code_path=code_rel)
-        doc.overview = overview.strip("\n")
+        doc.sections = {k: v.strip("\n") for k, v in sections.items()}
+        doc.section_order = list(sections.keys())
         p = self.path_for(code_rel)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(doc.render(), encoding="utf-8")
-
-    def write_root_doc(self, name: str, text: str) -> None:
-        """镜像根的说明文档（如 PROJECT.md），程序生成，LLM不可触碰。"""
-        p = self.root / name
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text, encoding="utf-8")
 
     def delete(self, code_rel: str) -> bool:
         p = self.path_for(code_rel)

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdiff"
-version = "0.2.0"
-description = "白话版Git：给代码仓库建平行白话镜像，人审白话不审代码"
+version = "0.3.0"
+description = "白话版Git：源仓库每次提交的白话影子，人审白话不审代码"
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Yang-rich-power" }]

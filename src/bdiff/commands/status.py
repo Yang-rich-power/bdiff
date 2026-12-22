@@ -1,10 +1,10 @@
-"""bdiff status：健康度三数字。全部机器事实。"""
+"""bdiff status：影子仓库的机器事实。不追求覆盖率，只看讲过的准不准。"""
 from __future__ import annotations
 
 from pathlib import Path
 
-from ..manifest import Manifest
 from ..commands.sync import _code_file_hashes  # 复用hash收集
+from ..manifest import Manifest
 from ..workspace import find_repo, require_mirror
 
 
@@ -15,21 +15,14 @@ def cmd_status(repo: Path | None = None) -> int:
     code_files = _code_file_hashes(repo, None)
     h = manifest.health(repo, code_files)
 
-    total = len(code_files)
-    stale, orphan, missing = len(h["stale"]), len(h["orphan_files"]), len(h["missing"])
-    print(f"覆盖率  (有新鲜白话的代码文件占比): {h['coverage']:.0%}  ({len(code_files) - len(h['missing'])}/{total})")
-    print(f"新鲜率  (镜像与当前代码一致的比例): {h['freshness']:.0%}")
-    print(f"孤儿    (代码已删除但镜像还在): {orphan}")
-    if h["stale"]:
-        print(f"\n过期({stale}): 待 bdiff sync")
-        for s in h["stale"][:10]:
+    print(f"影子文件: {len(manifest.entries)} 个（只讲被提交变更触碰过的文件）")
+    print(f"新鲜率  (影子与当前代码一致): {h['freshness']:.0%}")
+    print(f"孤儿    (代码已删除但影子还在): {h['orphans']}")
+    stale = h["stale"]
+    if stale:
+        print(f"\n待重讲({len(stale)}): 内容已变但影子未跟上 → bdiff sync")
+        for s in stale[:10]:
             print(f"  - {s}")
-        if stale > 10:
-            print(f"  … 共{stale}个")
-    if missing:
-        print(f"\n未覆盖({missing}): 从未生成白话")
-        for s in h["missing"][:10]:
-            print(f"  - {s}")
-        if missing > 10:
-            print(f"  … 共{missing}个")
+        if len(stale) > 10:
+            print(f"  … 共{len(stale)}个")
     return 0
