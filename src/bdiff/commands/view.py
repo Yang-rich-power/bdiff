@@ -66,6 +66,8 @@ def _beautify(diff_text: str) -> str:
     for ln in diff_text.splitlines():
         if _FM_LINE.match(ln):
             continue
+        if ln.strip().lstrip("+-") == "---":
+            continue  # frontmatter 分隔线（机器事实区域），不进人的审查视野
         if ln.startswith(("--- ", "+++ ")):
             p = ln[4:].strip()
             if p.startswith(("a/", "b/")):
