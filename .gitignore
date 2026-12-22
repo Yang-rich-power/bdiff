@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+
+# 演示仓库（含嵌套.git与镜像，run_demo.py 可重建）
+testdata/demo-app/
+testdata/demo-app.blang/
