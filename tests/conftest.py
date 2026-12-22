@@ -24,9 +24,11 @@ def _isolate_user_config(monkeypatch):
 
 
 @pytest.fixture
-def repo(tmp_path: Path) -> Path:
-    """已提交一版代码的样例仓库。"""
+def repo(tmp_path: Path, monkeypatch) -> Path:
+    """已提交一版代码的样例仓库（cwd已切入，模拟真实命令行场景）。"""
     r = tmp_path / "demo"
+    r.mkdir()
+    monkeypatch.chdir(r)
     (r / "src").mkdir(parents=True)
     (r / "src" / "matcher.py").write_text(
         "class Matcher:\n"

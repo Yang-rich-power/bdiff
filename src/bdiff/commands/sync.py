@@ -6,16 +6,24 @@
 from __future__ import annotations
 
 import difflib
+import time
 from pathlib import Path
 
 from ..config import Config, load_config
 from ..context import ContextCollector
 from ..gitrepo import FileDiff, GitError, commit, diff_worktree, head_commit, run_git
-from ..langs import Symbol, adapter_for, precise_touched
+from ..langs import Symbol, adapter_for, is_code_file, precise_touched
 from ..llm import LLMClient, LLMError
 from ..manifest import Manifest, sha256_text
 from ..mirror import Mirror
-from ..prompts import SYSTEM_PROMPT, build_overview_prompt, build_rewrite_prompt, build_section_prompt
+from ..prompts import (
+    PROJECT_MAP_SYSTEM_PROMPT,
+    SYSTEM_PROMPT,
+    build_overview_prompt,
+    build_project_map_prompt,
+    build_rewrite_prompt,
+    build_section_prompt,
+)
 from ..validators import GateResult, validate_coverage, validate_section
 from ..workspace import find_repo, require_mirror
 
@@ -47,17 +55,43 @@ def cmd_sync(
     # ---- 变更定位 ----
     diffs: dict[str, FileDiff] = {fd.path: fd for fd in diff_worktree(repo, paths)}
     targets: set[str] = set(diffs)
+    code_files: dict[str, str] = {}
+    did_classify = False
     if all_files:
         code_files = _code_file_hashes(repo, paths)
+        if dry_run and _need_classify(mirror_dir, manifest) and not quiet:
+            print("[dry-run] 首次全量将先做项目分级（PROJECT.md + 一句话档），核心文件才全符号投影。")
+        # ---- 项目分级：首投先分级，边缘文件只留一句话；分级失败降级全投影 ----
+        if not dry_run and _need_classify(mirror_dir, manifest):
+            pmap = _classify_project(client, repo, mirror, manifest, head, sorted(code_files), quiet)
+            if pmap:
+                did_classify = True
+                targets -= set(pmap["brief"])
+                targets -= set(pmap.get("auto_brief") or [])
+                manifest.save()  # 分级即落盘：中途挂掉也不重分类、一句话档不重写
         health = manifest.health(repo, code_files)
         targets.update(health["missing"])
         targets.update(health["stale"])
         targets.difference_update(health["orphan_files"])
     if paths:
         targets = {t for t in targets if _match(t, paths)}
+        # 显式路径=强制完整建档：补上未变更但缺档/一句话档的文件
+        if not all_files:
+            code_files = _code_file_hashes(repo, paths)
+        for rel in code_files:
+            if rel in targets:
+                continue
+            entry = manifest.get(manifest.md_path_for(rel))
+            if (entry and entry.level == "brief") or mirror.read(rel) is None:
+                targets.add(rel)
 
     if not targets:
-        if not quiet:
+        if did_classify:
+            manifest.save()
+            commit(mirror_dir, "bdiff sync: 项目分级完成（PROJECT.md）")
+            if not quiet:
+                print("项目分级完成：PROJECT.md 已生成，无需同步其他文件。")
+        elif not quiet:
             print("没有需要同步的变更。")
         return 0
 
@@ -71,6 +105,8 @@ def cmd_sync(
         try:
             ok = _sync_one(rel, diffs.get(rel), repo, mirror, manifest, client, collector, head, all_files, dry_run, quiet)
             (synced if ok else failed).append(rel)
+            if ok and not dry_run:
+                manifest.save()  # 逐文件进度落盘：中断后重跑只补未完成的
         except (LLMError, GitError) as e:
             failed.append(rel)
             print(f"[失败] {rel}: {e}")
@@ -81,8 +117,8 @@ def cmd_sync(
         return 1 if failed else 0
 
     manifest.save()
-    if synced or deleted or failed:
-        msg = _commit_message(synced, deleted, failed)
+    if synced or deleted or failed or did_classify:
+        msg = _commit_message(synced, deleted, failed, did_classify)
         commit(mirror_dir, msg)
     if not quiet:
         for rel in synced:
@@ -119,7 +155,14 @@ def _sync_one(
     old_symbols = adapter.symbols(old_source) if old_source else []
     old_names = {s.name for s in old_symbols}
 
-    if adapter.name == "fallback":
+    entry = manifest.get(manifest.md_path_for(rel))
+    is_brief = bool(entry and entry.level == "brief")
+
+    if is_brief:
+        # 一句话档被触碰：升级为全符号投影，成功后 level 改回 core
+        targets: list[Symbol] = list(symbols_new)
+        need_pair: set[str] = set()
+    elif adapter.name == "fallback":
         targets: list[Symbol] = []
         need_pair: set[str] = set()
     elif is_new_file:
@@ -242,6 +285,152 @@ def _rewrite_section(client, rel, new_source, diff_text, sym: Symbol, errors: li
         return None
 
 
+def _need_classify(mirror_dir: Path, manifest: Manifest) -> bool:
+    return not (mirror_dir / "PROJECT.md").exists() or manifest.project is None
+
+
+# 分类清单容量：代码文件最多300，非代码文件最多120，防大仓打爆输出
+SHOW_CODE_CAP = 300
+SHOW_OTHER_CAP = 120
+# 清单里每个目录最多抽样的非代码文件数：机械公平分配，不判断语义
+SAMPLE_PER_DIR = 10
+AUTO_BRIEF_LINE = "（产物/数据类文件，分级清单截断未逐个讲解；`bdiff sync <路径>` 可补建档。）"
+LEFTOVER_BRIEF_LINE = "（边缘文件，分级时未单独讲解；`bdiff sync <路径>` 可补建档。）"
+
+
+def _classify_project(
+    client, repo: Path, mirror: Mirror, manifest: Manifest, head: str, file_list: list[str], quiet: bool
+) -> dict | None:
+    """一次性项目分级：LLM 看文件清单+符号摘要 → PROJECT.md + 边缘文件一句话档。
+
+    职责划分：语义判断（core/brief/目录整体归档）全归LLM；程序只做机械保护——
+    清单代码优先+容量上限、非代码文件每目录抽样≤10并标注目录总数（公平展示）、
+    目录级归档机械展开锚定、LLM未标记的文件诚实兜底。程序不做任何语义宣称。
+    失败返回 None，调用方降级为全量投影（下次 --all 会重试分级）。
+    """
+    code_rel = sorted(r for r in file_list if is_code_file(r))
+    other_rel = sorted(r for r in file_list if not is_code_file(r))
+    # 语义归LLM，程序只管公平：每目录抽样≤SAMPLE_PER_DIR个非代码文件进清单
+    by_dir: dict[str, list[str]] = {}
+    for rel in other_rel:
+        by_dir.setdefault(Path(rel).parent.as_posix(), []).append(rel)
+    shown_other: list[str] = []
+    sampled_total: dict[str, int] = {}  # 抽样目录 → 该目录非代码文件总数
+    for d in sorted(by_dir):
+        members = by_dir[d]
+        shown_other.extend(members[:SAMPLE_PER_DIR])
+        if len(members) > SAMPLE_PER_DIR:
+            sampled_total[d] = len(members)
+        if len(shown_other) >= SHOW_OTHER_CAP:
+            break
+    shown_other = shown_other[:SHOW_OTHER_CAP]
+    shown = code_rel[:SHOW_CODE_CAP] + shown_other
+    shown_set = set(shown)
+    auto_brief = [r for r in other_rel if r not in shown_set]
+
+    file_index: dict[str, str] = {}
+    for rel in shown:
+        syms = ""
+        adapter = adapter_for(rel)
+        if adapter.name != "fallback":
+            try:
+                src = (repo / rel).read_text(encoding="utf-8", errors="replace")[:20000]
+                names = [f"{s.name}({s.kind})" for s in adapter.symbols(src)][:15]
+                syms = ", ".join(names)
+            except OSError:
+                pass
+        file_index[rel] = syms
+    # 大目录在清单末尾加目录条目：LLM做语义归档（可用目录路径），程序机械展开
+    for d, n in sorted(sampled_total.items()):
+        picked = sum(1 for r in shown_other if Path(r).parent.as_posix() == d)
+        file_index[f"{d}/"] = f"（此目录共{n}个非代码文件，上面抽样了{picked}个）"
+    try:
+        data = client.chat(PROJECT_MAP_SYSTEM_PROMPT, build_project_map_prompt(file_index, total=len(file_list)))
+        obj = LLMClient.parse_json_object(data)
+    except LLMError:
+        return None
+    overview = str(obj.get("overview", "")).strip()
+    if not overview:
+        return None
+    valid = set(file_index)
+    core = [p for p in (obj.get("core") or []) if isinstance(p, str) and not p.endswith("/") and p in valid]
+    brief_files: dict[str, str] = {}
+    brief_dirs: dict[str, tuple[str, int]] = {}
+    brief_raw = obj.get("brief")
+    if isinstance(brief_raw, dict):
+        for p, t in brief_raw.items():
+            line = str(t).strip()
+            if not (isinstance(p, str) and line):
+                continue
+            if p.endswith("/"):
+                d = p.rstrip("/")
+                if d in sampled_total:
+                    brief_dirs[d] = (line, sampled_total[d])
+            elif p in valid:
+                brief_files[p] = line
+            elif p.rstrip("/") in sampled_total:  # 目录键没带斜杠也认
+                d = p.rstrip("/")
+                brief_dirs[d] = (line, sampled_total[d])
+    if not core and not brief_files and not brief_dirs:
+        return None
+    # 目录级归档机械展开锚定到文件；文件级键优先于目录级
+    for d, (line, _n) in brief_dirs.items():
+        for rel in by_dir[d]:
+            brief_files.setdefault(rel, line)
+    # 清单内LLM既没标core/brief/目录的非代码文件：诚实兜底，绝不进全投影循环
+    briefed = set(brief_files)
+    leftover = [p for p in shown_other if p not in briefed and p not in set(core)]
+
+    mirror.write_root_doc("PROJECT.md", _render_project_md(overview, core, brief_files, brief_dirs))
+    manifest.project = {"classified_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "files": len(file_list)}
+    for rel, line in sorted(brief_files.items()):
+        _write_brief_entry(repo, mirror, manifest, head, rel, line)
+    for rel in auto_brief:
+        if rel not in briefed:
+            _write_brief_entry(repo, mirror, manifest, head, rel, AUTO_BRIEF_LINE)
+    for rel in leftover:
+        _write_brief_entry(repo, mirror, manifest, head, rel, LEFTOVER_BRIEF_LINE)
+    if not quiet:
+        auto_n = sum(1 for r in auto_brief if r not in briefed) + len(leftover)
+        extra = f"；兜底一句话档 {auto_n} 个" if auto_n else ""
+        dinfo = f"；整目录归档 {len(brief_dirs)} 个" if brief_dirs else ""
+        print(f"[分级] 核心文件 {len(core)} 个→全投影；边缘文件 {len(brief_files)} 个→一句话档{dinfo}{extra}；PROJECT.md 已生成。")
+    return {"overview": overview, "core": core, "brief": brief_files, "auto_brief": auto_brief, "brief_dirs": brief_dirs}
+
+
+def _write_brief_entry(repo: Path, mirror: Mirror, manifest: Manifest, head: str, rel: str, line: str) -> None:
+    try:
+        src = (repo / rel).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    mirror.write_brief(rel, line)
+    _anchor(mirror, rel, rel_code_hash=sha256_text(src), head=head)
+    manifest.set_entry(rel, sha256_text(src), head, [], level="brief")
+
+
+def _render_project_md(overview: str, core: list[str], brief: dict[str, str], brief_dirs: dict | None = None) -> str:
+    out = [
+        "# PROJECT 总览",
+        "",
+        "> bdiff 自动生成的项目地图（分级投影的根）。边缘文件被 diff 触碰会自动升级为全投影；"
+        "删除本文件后重跑 `bdiff sync --all` 可重新分级。",
+        "",
+        "## 项目脉络",
+        "",
+        overview,
+        "",
+        f"## 核心文件（全投影，{len(core)}个）",
+        "",
+    ]
+    out += [f"- {p}" for p in core] or ["- （无）"]
+    if brief_dirs:
+        out += ["", f"## 边缘目录（整目录一句话档，{len(brief_dirs)}个）", ""]
+        out += [f"- {d}/（{n}个文件）— {t}" for d, (t, n) in sorted(brief_dirs.items())]
+    out += ["", f"## 边缘文件（一句话档，{len(brief)}个）", ""]
+    out += [f"- {p} — {t}" for p, t in sorted(brief.items())] or ["- （无）"]
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
 def _anchor(mirror: Mirror, rel: str, rel_code_hash: str, head: str) -> None:
     from ..mirror import MirrorDoc
 
@@ -289,8 +478,8 @@ def _match(rel: str, paths: list[str]) -> bool:
     return any(rel == pat or rel.startswith(pat.rstrip("/") + "/") for pat in paths)
 
 
-def _commit_message(synced: list[str], deleted: list[str], failed: list[str]) -> str:
-    parts = [f"bdiff sync: 同步{len(synced)} 删除{len(deleted)}"]
+def _commit_message(synced: list[str], deleted: list[str], failed: list[str], classified: bool = False) -> str:
+    parts = [f"bdiff sync: 同步{len(synced)} 删除{len(deleted)}" + ("（含项目分级）" if classified else "")]
     if synced:
         parts.append("更新: " + ", ".join(Path(s).name for s in synced[:8]))
     if deleted:

@@ -7,7 +7,8 @@ import sys
 from .commands.init import cmd_init
 from .commands.sync import cmd_sync
 from .commands.status import cmd_status
-from .commands.view import cmd_diff, cmd_read
+from .commands.view import cmd_diff, cmd_read, cmd_read_overview
+from .commands.hook import cmd_hook
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -29,8 +30,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp_diff.add_argument("--stat", action="store_true", help="只看统计")
 
     sp_read = sub.add_parser("read", help="看某文件的白话说明")
-    sp_read.add_argument("path", help="代码文件路径（仓库相对路径）")
+    sp_read.add_argument("path", nargs="?", default=None, help="代码文件路径（仓库相对路径）")
     sp_read.add_argument("--symbol", help="只看某符号小节")
+    sp_read.add_argument("--overview", action="store_true", help="看项目总览（PROJECT.md）")
+
+    sp_hook = sub.add_parser("hook", help="pre-commit 自动同步（install/uninstall）")
+    sp_hook.add_argument("action", choices=["install", "uninstall"], help="安装/卸载")
     return p
 
 
@@ -46,7 +51,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "diff":
             return cmd_diff(args.range, args.stat)
         if args.cmd == "read":
+            if args.overview:
+                return cmd_read_overview()
+            if not args.path:
+                print("错误: 用法 bdiff read <路径> 或 bdiff read --overview")
+                return 1
             return cmd_read(args.path, args.symbol)
+        if args.cmd == "hook":
+            return cmd_hook(args.action)
     except KeyboardInterrupt:
         print("\n中断。")
         return 130

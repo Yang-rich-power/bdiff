@@ -26,6 +26,36 @@ SYSTEM_PROMPT = f"""你是代码变更的白话投影员：把代码 diff 投影
 
 {STYLE_RULES}"""
 
+PROJECT_MAP_SYSTEM_PROMPT = """你是软件项目结构分析员。根据文件清单给项目分级，只输出 JSON，不输出其他文字。
+规则：
+- core 只列理解项目脉络必须精读的文件（业务主流程、架构承重点），宁缺勿滥，一般不超过清单的三分之一。
+- brief 是边缘文件（工具类/配置/胶水代码），每个配一句白话作用说明（不超过40字）；从文件名和符号名推断，推断不出就写"作用待确认"。
+- 路径只能取自清单，禁止编造路径。
+- 中文书写，代码标识符保留原文。"""
+
+
+def build_project_map_prompt(file_index: dict[str, str], total: int | None = None) -> str:
+    """项目分级 user prompt。file_index 有序：代码文件在前（调用方排好）；total=全仓文件数。"""
+    items = list(file_index.items())  # 保序，禁止重排
+    total_n = total if total is not None else len(items)
+    lines = [f"- {p}" + (f"  符号: {s}" if s else "") for p, s in items]
+    note = ""
+    if total_n > len(items):
+        note = (
+            f"\n（共{total_n}个文件，此处仅列前{len(items)}个——代码优先；"
+            "未列出的文件会兜底一句话档。大目录只抽样展示了部分（目录条目标了总数），"
+            "这类目录建议直接用目录路径整体归档）"
+        )
+    return f"""项目分级清单（共{total_n}个文件）{note}:
+{chr(10).join(lines)}
+
+请分级：
+- core: 理解项目脉络必须精读的文件，路径数组。
+- brief: 边缘文件，对象为 路径 → 一句话作用。路径可以是文件，也可以是目录（以/结尾，
+  表示"该目录下所有非代码文件都是这个性质"，程序会展开锚定整目录）。
+
+输出 JSON：{{"overview": "项目脉络总述：架构分层、核心主流程、数据怎么流，3-8句", "core": ["..."], "brief": {{"路径或目录/": "一句话"}}}}"""
+
 
 def _hunks_text(diff_lines: list[str]) -> str:
     return "\n".join(diff_lines)

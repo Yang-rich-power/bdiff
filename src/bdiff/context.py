@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 
 from .gitrepo import FileDiff, run_git
+from .langs import code_extensions
 
 
 class ContextCollector:
@@ -46,7 +47,12 @@ class ContextCollector:
         names = [s for s in symbols if len(s) >= 4][:5]
         if not names:
             return []
-        out = run_git(self.repo, "grep", "-n", "-I", "-F", "-e", names[0], *names[1:], "--", "*.py", "*.java", check=False)
+        out = run_git(
+            self.repo, "grep", "-n", "-I", "-F",
+            "-e", names[0], *names[1:], "--",
+            *[f"*{e}" for e in code_extensions()],  # 代码扩展名从语言注册表派生
+            check=False,
+        )
         refs: list[str] = []
         for line in out.splitlines():
             if ":" not in line:

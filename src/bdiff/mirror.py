@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .langs import code_extensions
+
 FRONTMATTER_KEYS = ("code", "code_hash", "commit", "generator")
 
 
@@ -124,9 +126,9 @@ class Mirror:
     def path_for(self, code_rel: str) -> Path:
         if code_rel.endswith(".md"):
             return self.root / code_rel
-        for ext in (".py", ".java"):
-            if code_rel.endswith(ext):
-                return self.root / (code_rel[: -len(ext)] + ".md")
+        suffix = Path(code_rel).suffix.lower()
+        if suffix and suffix in code_extensions():  # 代码扩展名从语言注册表派生
+            return self.root / (code_rel[: -len(suffix)] + ".md")
         return self.root / (code_rel + ".md")
 
     def read(self, code_rel: str) -> MirrorDoc | None:
@@ -155,6 +157,20 @@ class Mirror:
         doc.overview = overview.strip("\n")
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(doc.render(), encoding="utf-8")
+
+    def write_brief(self, code_rel: str, overview: str) -> None:
+        """一句话档：只有总述、无符号小节。分级投影的边缘文件形态。"""
+        doc = MirrorDoc(code_path=code_rel)
+        doc.overview = overview.strip("\n")
+        p = self.path_for(code_rel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(doc.render(), encoding="utf-8")
+
+    def write_root_doc(self, name: str, text: str) -> None:
+        """镜像根的说明文档（如 PROJECT.md），程序生成，LLM不可触碰。"""
+        p = self.root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
 
     def delete(self, code_rel: str) -> bool:
         p = self.path_for(code_rel)

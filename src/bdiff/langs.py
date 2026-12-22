@@ -201,6 +201,18 @@ def adapter_for(path: str) -> LanguageAdapter:
     return _FALLBACK
 
 
+def code_extensions() -> tuple[str, ...]:
+    """全部已注册适配器的扩展名并集——"什么是代码文件"的唯一事实源。
+
+    镜像命名、manifest键规则、引用搜索路径都从这里派生；新增语言适配器后自动生效。
+    """
+    return tuple(sorted({e for a in _ADAPTERS for e in a.extensions}))
+
+
+def is_code_file(path: str) -> bool:
+    return adapter_for(path) is not _FALLBACK
+
+
 def touched_symbols(path: str, new_source: str, fd: FileDiff) -> list[Symbol]:
     return adapter_for(path).touched(new_source, fd.hunks)
 

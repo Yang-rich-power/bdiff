@@ -9,6 +9,19 @@ from ..gitrepo import run_git
 from ..workspace import find_repo, require_mirror
 
 
+def cmd_read_overview(repo: Path | None = None) -> int:
+    """看项目总览（分级投影的根 PROJECT.md）。"""
+    repo = repo or find_repo()
+    mirror_dir = require_mirror(repo)
+    p = mirror_dir / "PROJECT.md"
+    if not p.exists():
+        print("还没有项目总览（PROJECT.md）。先运行: bdiff sync --all")
+        return 1
+    text = p.read_text(encoding="utf-8")
+    print(text, end="" if text.endswith("\n") else "\n")
+    return 0
+
+
 def cmd_read(path: str, symbol: str | None = None, repo: Path | None = None) -> int:
     repo = repo or find_repo()
     mirror_dir = require_mirror(repo)
@@ -23,9 +36,12 @@ def cmd_read(path: str, symbol: str | None = None, repo: Path | None = None) -> 
     entry = manifest.get(manifest.md_path_for(path))
     abs_p = repo / path
     fresh = bool(entry and abs_p.exists() and sha256_text(abs_p.read_text(encoding="utf-8", errors="replace")) == entry.code_hash)
+    tier = "一句话档" if (entry and entry.level == "brief") else "全投影"
 
-    print(f"# {path}  [{'新鲜' if fresh else '过期或未同步'}]")
+    print(f"# {path}  [{'新鲜' if fresh else '过期或未同步'}] [{tier}]")
     print(f"锚定: commit={entry.commit if entry else '-'} hash={entry.code_hash if entry else '-'}")
+    if tier == "一句话档":
+        print("（边缘文件只留一句话；被 diff 触碰后自动升级为全投影）")
     print()
     if doc.overview:
         print(doc.overview)

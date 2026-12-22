@@ -57,11 +57,23 @@ GOOD_INIT = {
 
 def fake_for_init_sections():
     script = [
+        ("项目分级清单", _classify_json()),
         ("文件总述", _overview_json()),
     ]
     for name, text in GOOD_INIT.items():
         script.append((f"目标符号: {name}", _section_json(name, text)))
     return script
+
+
+def _classify_json(overview="demo项目：名字匹配示例。主流程是按阈值过滤名字。"):
+    return json.dumps(
+        {
+            "overview": overview,
+            "core": ["src/matcher.py"],
+            "brief": {"README.md": "项目说明文档，不含代码逻辑。"},
+        },
+        ensure_ascii=False,
+    )
 
 
 class TestInit:
